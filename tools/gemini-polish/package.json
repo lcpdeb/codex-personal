@@ -1,0 +1,8 @@
+{
+  "name": "codex-polish-relay",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "ws": "8.23.1"
+  }
+}
