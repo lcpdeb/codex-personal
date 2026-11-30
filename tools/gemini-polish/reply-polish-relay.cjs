@@ -7,7 +7,7 @@ const { EOL } = require('node:os');
 const { join, resolve: resolvePath } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { WebSocket, WebSocketServer } = require('ws');
-const { protectReply, restoreReply } = require('./reply-markup.cjs');
+const { prepareReply, restoreReply } = require('./reply-markup.cjs');
 
 const [appServerExecutable, relayPortArgument, desktopExecutable] = process.argv.slice(2);
 const config = JSON.parse(readFileSync(0, 'utf8'));
@@ -123,7 +123,12 @@ async function polishAnswer(original, context)
     }
 
     const { model, apiKey, timeoutSeconds, instructionParagraphs } = settings;
-    const { draft, parts, markerPrefix } = await protectReply(original);
+    const prepared = await prepareReply(original);
+    const { draft } = prepared;
+    if (draft.length === 0)
+    {
+        return { text: original, succeeded: true };
+    }
     const request = new AbortController();
     const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeoutSeconds * 1000), request.signal]);
     try
@@ -155,7 +160,7 @@ async function polishAnswer(original, context)
             return failedPolish(original, '润色网关未返回完整的正文');
         }
 
-        const result = parts.length > 0 ? await restoreReply(polished, parts, markerPrefix) : { text: polished };
+        const result = await restoreReply(original, prepared, JSON.parse(polished));
         if (result.failureReason)
         {
             return failedPolish(original, result.failureReason);

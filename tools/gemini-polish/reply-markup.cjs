@@ -1,149 +1,230 @@
-const { randomBytes } = require('node:crypto');
-
 const annotationLine = /^[ \t]*:codex-annotation\{index="\d+"(?:[ \t]+id="[^"\r\n]+")?\}[ \t]*(?=\r?$)/gm;
+const linkLineNumber = /\((?:line[ \t]+\d+|第[ \t]*\d+[ \t]*行)\)(?=[ \t]*$)/i;
+const chinesePunctuation = '，。！？；：、';
+const leadingEmphasisEdge = new RegExp('^[ \\t' + chinesePunctuation + ']+');
+const trailingEmphasisEdge = new RegExp('[ \\t' + chinesePunctuation + ']+$');
+const textContainers = new Set([
+    'paragraph', 'atxHeadingText', 'setextHeadingText', 'tableContent',
+    'labelText', 'strongText', 'emphasisText', 'strikethroughText'
+]);
+const literalTextTokens = new Set([
+    'data', 'characterEscape', 'escapeMarker', 'characterEscapeValue',
+    'characterReference', 'characterReferenceMarker', 'characterReferenceMarkerNumeric',
+    'characterReferenceMarkerHexadecimal', 'characterReferenceValue', 'characterReferenceMarkerSemi'
+]);
 
 async function parseMarkup(text)
 {
     const { parse, postprocess, preprocess } = await import('micromark');
-    const events = postprocess(parse().document().write(preprocess()(text, undefined, true)));
-    const bomLength = text.charCodeAt(0) === 0xfeff ? 1 : 0;
-    const blocks = [];
-    const links = [];
-    let link;
+    const { gfm } = await import('micromark-extension-gfm');
+    return postprocess(parse({ extensions: [gfm()] }).document().write(preprocess()(text, undefined, true)));
+}
+
+function markupStructure(events)
+{
+    return events
+        .filter(([, { type }]) => !literalTextTokens.has(type))
+        .map(([direction, { type }]) => direction + ':' + type)
+        .join(' ');
+}
+
+async function prepareReply(original)
+{
+    const events = await parseMarkup(original);
+    const bomLength = original.charCodeAt(0) === 0xfeff ? 1 : 0;
+    const annotations = [...original.matchAll(annotationLine)];
+    const parents = [];
+    const inlineLinks = new Set();
+    const labelLineNumbers = new Map();
+    const ranges = [];
     let imageDepth = 0;
-    for (const [direction, { type, start, end }] of events)
+    for (const [direction, token] of events)
     {
-        if (type === 'image')
-        {
-            imageDepth += direction === 'enter' ? 1 : -1;
-            continue;
-        }
-        if (imageDepth > 0)
-        {
-            continue;
-        }
+        const { type } = token;
+        const start = token.start.offset + bomLength;
+        const end = token.end.offset + bomLength;
         if (direction === 'enter')
         {
-            if (type === 'link')
+            if (type === 'image')
             {
-                link = {};
+                imageDepth++;
             }
+            if (type === 'resource' && parents.at(-1)?.type === 'link')
+            {
+                inlineLinks.add(parents.at(-1));
+            }
+            if (type === 'labelText')
+            {
+                const lineNumber = linkLineNumber.exec(original.slice(start, end));
+                if (lineNumber)
+                {
+                    labelLineNumbers.set(token, start + lineNumber.index);
+                }
+            }
+            parents.push(token);
             continue;
         }
 
-        if (type === 'codeFenced')
+        parents.pop();
+        if (type === 'image')
         {
-            const opening = start.offset + bomLength;
-            const lineStart = Math.max(text.lastIndexOf('\n', opening - 1), text.lastIndexOf('\r', opening - 1)) + 1;
-            blocks.push({ start: lineStart, end: end.offset + bomLength, type: 'codeBlock' });
+            imageDepth--;
         }
-        else if (type === 'label')
+        if (imageDepth > 0 || annotations.some((match) => start < match.index + match[0].length && match.index < end))
         {
-            link.labelStart = start.offset + bomLength + 1;
-            link.labelEnd = end.offset + bomLength - 1;
+            continue;
         }
-        else if (type === 'resourceDestination')
+
+        if (type === 'data' && textContainers.has(parents.at(-1)?.type))
         {
-            link.start = start.offset + bomLength;
-            link.end = end.offset + bomLength;
+            const label = parents.findLast((parent) => parent.type === 'labelText');
+            const endOfText = Math.min(end, labelLineNumbers.get(label) ?? end);
+            const source = original.slice(start, endOfText);
+            const text = source.trim();
+            if (/\p{L}/u.test(text) && !/[\r\n]/.test(text))
+            {
+                const textStart = start + source.length - source.trimStart().length;
+                const link = parents.findLast((parent) => parent.type === 'link');
+                ranges.push({ start: textStart, end: textStart + text.length, text, link });
+            }
         }
-        else if (type === 'link' && link.start !== undefined)
+        else if (type === 'strongText' || type === 'emphasisText')
         {
-            links.push(link);
+            const markerLength = type === 'strongText' ? 2 : 1;
+            const link = parents.findLast((parent) => parent.type === 'link');
+            ranges.push(
+                { start: start - markerLength, end: start, opening: true, link },
+                { start: end, end: end + markerLength, opening: false, link }
+            );
         }
     }
-    return { blocks, links };
+
+    const draft = [];
+    const parts = ranges
+        .filter(({ link }) => !link || inlineLinks.has(link))
+        .sort((first, second) => first.start - second.start);
+    for (const part of parts)
+    {
+        if (part.text !== undefined)
+        {
+            part.id = draft.length + 1;
+            draft.push({ id: part.id, text: part.text });
+        }
+    }
+    return { draft, parts, structure: markupStructure(events) };
 }
 
-async function protectReply(original)
+async function formatReply(text, emphasisMarkers)
 {
-    const { blocks, links } = await parseMarkup(original);
-    const parts = [...blocks];
-    for (const match of original.matchAll(annotationLine))
-    {
-        const start = match.index;
-        if (!blocks.some((block) => start >= block.start && start < block.end))
-        {
-            parts.push({ type: 'annotation', start, end: start + match[0].length, firstLine: start === 0 });
-        }
-    }
-    for (const link of links)
-    {
-        const label = original.slice(link.labelStart, link.labelEnd);
-        const lineNumber = /\((?:line[ \t]+\d+|第[ \t]*\d+[ \t]*行)\)(?=[ \t]*$)/i.exec(label);
-        let labelLocation;
-        if (lineNumber)
-        {
-            const start = link.labelStart + lineNumber.index;
-            labelLocation = { type: 'linkLineNumber', start, end: start + lineNumber[0].length };
-            parts.push(labelLocation);
-        }
-        parts.push({ type: 'linkTarget', start: link.start, end: link.end, labelLocation });
-    }
-    if (parts.length === 0)
-    {
-        return { draft: original, parts };
-    }
-
-    parts.sort((first, second) => first.start - second.start);
-    const markerPrefix = `REPLY-POLISH-${randomBytes(8).toString('hex')}-`;
-    let draft = '';
+    let formatted = '';
     let copiedUntil = 0;
-    for (const [index, part] of parts.entries())
+    for (let first = 0; first < emphasisMarkers.length;)
     {
-        part.marker = `${markerPrefix}${index + 1}-END`;
-        part.text = original.slice(part.start, part.end);
-        draft += original.slice(copiedUntil, part.start) + part.marker;
-        copiedUntil = part.end;
+        const marker = emphasisMarkers[first];
+        let afterRun = first + 1;
+        // Adjacent delimiters such as *** move the punctuation past the entire run.
+        while (afterRun < emphasisMarkers.length && emphasisMarkers[afterRun].opening === marker.opening &&
+            /^[ \t]*$/.test(text.slice(emphasisMarkers[afterRun - 1].end, emphasisMarkers[afterRun].start)))
+        {
+            afterRun++;
+        }
+        const runEnd = emphasisMarkers[afterRun - 1].end;
+        const preceding = text.slice(copiedUntil, marker.start);
+        let trailingPunctuation = '';
+        copiedUntil = runEnd;
+        if (marker.opening)
+        {
+            const edge = leadingEmphasisEdge.exec(text.slice(runEnd, emphasisMarkers[afterRun]?.start))?.[0] ?? '';
+            formatted += preceding + edge.replace(/[ \t]/g, '');
+            copiedUntil += edge.length;
+        }
+        else
+        {
+            const edge = trailingEmphasisEdge.exec(preceding)?.[0] ?? '';
+            formatted += preceding.slice(0, preceding.length - edge.length);
+            trailingPunctuation = edge.replace(/[ \t]/g, '');
+        }
+        for (const delimiter of emphasisMarkers.slice(first, afterRun))
+        {
+            formatted += text.slice(delimiter.start, delimiter.end);
+        }
+        formatted += trailingPunctuation;
+        first = afterRun;
     }
-    return { draft: draft + original.slice(copiedUntil), parts, markerPrefix };
+    formatted += text.slice(copiedUntil);
+
+    const events = await parseMarkup(formatted);
+    const annotations = [...formatted.matchAll(annotationLine)];
+    const bomLength = formatted.charCodeAt(0) === 0xfeff ? 1 : 0;
+    // Insert spaces from right to left so later edits cannot shift earlier offsets.
+    let insertedSpace = false;
+    let imageDepth = 0;
+    for (let index = events.length - 1; index >= 0; index--)
+    {
+        const [direction, { type, start }] = events[index];
+        if (type === 'image')
+        {
+            imageDepth += direction === 'exit' ? 1 : -1;
+        }
+        if (imageDepth === 0 && direction === 'exit' && type === 'codeText')
+        {
+            const codeStart = start.offset + bomLength;
+            if (codeStart > 0 && chinesePunctuation.includes(formatted[codeStart - 1]) &&
+                !annotations.some((match) => codeStart >= match.index && codeStart < match.index + match[0].length))
+            {
+                formatted = formatted.slice(0, codeStart) + ' ' + formatted.slice(codeStart);
+                insertedSpace = true;
+            }
+        }
+    }
+    return { text: formatted, structure: markupStructure(insertedSpace ? await parseMarkup(formatted) : events) };
 }
 
-async function restoreReply(polished, parts, markerPrefix)
+async function restoreReply(original, { draft, parts, structure }, polished)
 {
-    const { blocks, links } = await parseMarkup(polished);
-    if (blocks.length > 0 || polished.search(annotationLine) !== -1)
+    if (!Array.isArray(polished) || polished.length !== draft.length)
     {
-        return { failureReason: '润色稿生成了额外的代码块或回复注释' };
-    }
-    const standaloneMarker = `^[ \\t]*(?<standalone>${markerPrefix}\\d+-END)[ \\t]*(?=\\r?$)`;
-    const inlineMarker = `(?<inline>${markerPrefix}(?:\\d+-END)?)`;
-    const markers = [...polished.matchAll(new RegExp(`${standaloneMarker}|${inlineMarker}`, 'dgm'))];
-    if (markers.length !== parts.length ||
-        markers.some(({ groups }, index) => (groups.standalone ?? groups.inline) !== parts[index].marker))
-    {
-        return { failureReason: '润色稿的占位符缺失、重复、格式错误或顺序错乱' };
+        return { failureReason: '润色稿必须返回与原稿数量相同的文字片段' };
     }
 
-    const linksByTarget = new Map(links.map((link) => [link.start, link]));
+    const textById = new Map();
+    for (const fragment of polished)
+    {
+        const { id, text } = fragment ?? {};
+        if (!Number.isInteger(id) || id < 1 || id > draft.length || textById.has(id) ||
+            typeof text !== 'string' || !text.trim() || /[\r\n\u2028\u2029\0]/.test(text))
+        {
+            return { failureReason: '润色稿含有无效或重复的片段编号，或片段正文不是单行纯文本' };
+        }
+        textById.set(id, text.trim());
+    }
+
     let restored = '';
     let copiedUntil = 0;
-    for (const [index, part] of parts.entries())
+    const emphasisMarkers = [];
+    for (const part of parts)
     {
-        const marker = markers[index];
-        let [start, end] = marker.indices.groups.standalone ?? marker.indices.groups.inline;
-        if (part.type === 'codeBlock' || part.type === 'annotation')
+        restored += original.slice(copiedUntil, part.start);
+        if (part.id === undefined)
         {
-            if (!marker.groups.standalone || (part.firstLine && marker.index !== 0))
-            {
-                return { failureReason: '润色稿改变了代码块或回复注释的行位置' };
-            }
-            [start, end] = marker.indices[0];
+            emphasisMarkers.push({ opening: part.opening, start: restored.length, end: restored.length + part.end - part.start });
+            restored += original.slice(part.start, part.end);
         }
-        else if (part.type === 'linkTarget')
+        else
         {
-            const link = linksByTarget.get(start);
-            const label = link && polished.slice(link.labelStart, link.labelEnd).trim();
-            if (!link || link.end !== end || !label ||
-                (part.labelLocation && !label.endsWith(part.labelLocation.marker)))
-            {
-                return { failureReason: '润色稿改变了链接目标或显示文字中的行号位置' };
-            }
+            const text = textById.get(part.id);
+            // Treat model output as text even when it contains Markdown punctuation.
+            restored += text === part.text ? part.text : text.replace(/[!-/:-@[-`{-~]/g, '\\$&');
         }
-        restored += polished.slice(copiedUntil, start) + part.text;
-        copiedUntil = end;
+        copiedUntil = part.end;
     }
-    return { text: restored + polished.slice(copiedUntil) };
+
+    const formatted = await formatReply(restored + original.slice(copiedUntil), emphasisMarkers);
+    if (formatted.structure !== structure)
+    {
+        return { failureReason: '润色稿改变了原稿的 Markdown 结构' };
+    }
+    return { text: formatted.text };
 }
 
-module.exports = { protectReply, restoreReply };
+module.exports = { prepareReply, restoreReply };
