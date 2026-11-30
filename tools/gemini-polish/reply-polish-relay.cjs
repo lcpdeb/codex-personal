@@ -21,6 +21,8 @@ if (typeof config.historyDirectory !== 'string' || !config.historyDirectory.trim
 const historyRoot = resolvePath(__dirname, config.historyDirectory);
 const activePolishRequests = new Set();
 const sidebandMessages = new Set(['rawResponseItem/completed', 'rawResponse/completed']);
+const codeBlockOpening = /^(?<prefix>[ \t]*(?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])[ \t]+)*)(?<fence>`{3,}|~{3,})(?<info>[^\r\n]*)/gm;
+const codeBlockInstruction = '形如 [[REPLY_POLISH_CODE_...]] 的独立行标记代表原文中的代码块。逐字保留每个标记及其顺序和段落位置，每个标记独占一行。';
 
 async function readPolishHistory(threadDirectory, currentTurnFile)
 {
@@ -76,6 +78,59 @@ async function savePolishHistory(threadDirectory, turnFile, record)
     }
 }
 
+function protectCodeBlocks(original)
+{
+    const blocks = [];
+    let markerPrefix;
+    let copiedUntil = 0;
+    let draft = '';
+    for (const match of original.matchAll(codeBlockOpening))
+    {
+        const { prefix, fence, info } = match.groups;
+        if (match.index < copiedUntil || (fence[0] === '`' && info.includes('`')))
+        {
+            continue;
+        }
+
+        const quoteDepth = prefix.split('>').length - 1;
+        const closingFence = new RegExp(`^(?:[ \\t]*>[ \\t]*){${quoteDepth}}[ \\t]*${fence[0]}{${fence.length},}[ \\t]*(?=\\r?$)`, 'gm');
+        closingFence.lastIndex = match.index + match[0].length;
+        const closing = closingFence.exec(original);
+        const blockEnd = closing ? closingFence.lastIndex : original.length;
+        markerPrefix ??= `[[REPLY_POLISH_CODE_${randomBytes(8).toString('hex')}_`;
+        blocks.push(original.slice(match.index, blockEnd));
+        draft += original.slice(copiedUntil, match.index) + `${markerPrefix}${blocks.length}]]`;
+        copiedUntil = blockEnd;
+    }
+    draft += original.slice(copiedUntil);
+    return { draft, blocks, markerPrefix };
+}
+
+function restoreCodeBlocks(polished, blocks, markerPrefix)
+{
+    if (polished.search(codeBlockOpening) !== -1)
+    {
+        return null;
+    }
+
+    const lines = polished.split(/(\r\n|\n|\r)/);
+    let restored = 0;
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 2)
+    {
+        if (!lines[lineIndex].includes(markerPrefix))
+        {
+            continue;
+        }
+        if (restored >= blocks.length || lines[lineIndex].trim() !== `${markerPrefix}${restored + 1}]]`)
+        {
+            return null;
+        }
+        lines[lineIndex] = blocks[restored];
+        restored++;
+    }
+    return restored === blocks.length ? lines.join('') : null;
+}
+
 async function polishAnswer(original, context)
 {
     let settings;
@@ -121,6 +176,7 @@ async function polishAnswer(original, context)
     }
 
     const { model, apiKey, timeoutSeconds, instructionParagraphs } = settings;
+    const { draft, blocks, markerPrefix } = protectCodeBlocks(original);
     const request = new AbortController();
     activePolishRequests.add(request);
     let timedOut = false;
@@ -141,8 +197,8 @@ async function polishAnswer(original, context)
                 model,
                 stream: false,
                 messages: [
-                    { role: 'system', content: instructionParagraphs.join(EOL + EOL) },
-                    { role: 'user', content: JSON.stringify({ context, draft: original }) }
+                    { role: 'system', content: [...instructionParagraphs, codeBlockInstruction].join(EOL + EOL) },
+                    { role: 'user', content: JSON.stringify({ context, draft }) }
                 ]
             }),
             redirect: 'manual',
@@ -160,6 +216,14 @@ async function polishAnswer(original, context)
             if (typeof polished !== 'string' || !polished.trim() || choice.finish_reason === 'length')
             {
                 failureReason = '润色网关未返回完整的正文';
+            }
+            else if (blocks.length > 0)
+            {
+                polished = restoreCodeBlocks(polished, blocks, markerPrefix);
+                if (polished === null)
+                {
+                    failureReason = '润色稿未原样保留代码块标记';
+                }
             }
         }
     }
