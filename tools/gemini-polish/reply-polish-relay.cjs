@@ -21,6 +21,7 @@ if (typeof config.historyDirectory !== 'string' || !config.historyDirectory.trim
 const historyRoot = resolvePath(__dirname, config.historyDirectory);
 const shutdown = new AbortController();
 const sidebandMessages = new Set(['rawResponseItem/completed', 'rawResponse/completed']);
+const codexAnnotationEnvelope = /^# Response annotations:[ \t]*\r?\nEach item contains text selected from an earlier Codex response and may include a user comment\.[^\r\n]*\r?\n<response-annotations>\r?\n([\s\S]*?)\r?\n<\/response-annotations>\r?\n(?:[ \t]*\r?\n)*## My request:[ \t]*(?=\r?$)/m;
 
 async function readPolishHistory(threadDirectory, currentTurnFile)
 {
@@ -82,6 +83,29 @@ function failedPolish(original, failureReason)
     return { text: `${original}\n\n润色失败。${failureReason}。以上为原稿。`, succeeded: false };
 }
 
+function preparePolishContextMessage(message)
+{
+    if (message.role !== 'user')
+    {
+        return message;
+    }
+
+    const content = message.content.replace(codexAnnotationEnvelope, (_, annotationsJson) =>
+    {
+        const parts = [];
+        for (const { text, annotation } of JSON.parse(annotationsJson))
+        {
+            parts.push('选中的回复：\n' + text);
+            if (annotation)
+            {
+                parts.push('评论：\n' + annotation);
+            }
+        }
+        return parts.join('\n\n') + '\n';
+    });
+    return { role: message.role, content };
+}
+
 async function polishAnswer(original, context)
 {
     const invalidEndpoint = '润色配置的 endpoint 必须是完整的 HTTP 或 HTTPS 地址';
@@ -129,6 +153,17 @@ async function polishAnswer(original, context)
     {
         return { text: original, succeeded: true };
     }
+
+    let requestContext;
+    try
+    {
+        requestContext = context.map(preparePolishContextMessage);
+    }
+    catch
+    {
+        return failedPolish(original, '无法读取 Codex 的批注上下文');
+    }
+
     const request = new AbortController();
     const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeoutSeconds * 1000), request.signal]);
     try
@@ -141,7 +176,7 @@ async function polishAnswer(original, context)
                 stream: false,
                 messages: [
                     { role: 'system', content: instructionParagraphs.join(EOL + EOL) },
-                    { role: 'user', content: JSON.stringify({ context, draft }) }
+                    { role: 'user', content: JSON.stringify({ context: requestContext, draft }) }
                 ]
             }),
             redirect: 'manual',
@@ -160,7 +195,8 @@ async function polishAnswer(original, context)
             return failedPolish(original, '润色网关未返回完整的正文');
         }
 
-        const result = await restoreReply(original, prepared, JSON.parse(polished));
+        const fencedArray = /^```json[ \t]*\r?\n(\s*\[[\s\S]*\]\s*)\r?\n```$/i.exec(polished.trim());
+        const result = await restoreReply(original, prepared, JSON.parse(fencedArray?.[1] ?? polished));
         if (result.failureReason)
         {
             return failedPolish(original, result.failureReason);
