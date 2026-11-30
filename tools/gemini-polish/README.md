@@ -1,21 +1,21 @@
-# Codex Gemini 润色
+# 回复润色工具
 
-为 Windows 上的 ChatGPT 桌面应用自动润色 Codex 的最终回答。你可以照常在同一个窗口提问、使用工具和查看进度。
+为 Windows 桌面应用自动润色最终回复。你可以照常在同一个窗口提问、使用工具和查看进度。
 
 ## 工作方式
 
 ```text
-ChatGPT 桌面窗口 ←→ 本机转发程序 ←→ 官方 Codex App Server
-                         └─ 最终回答 → Gemini 网关
+桌面窗口 ←→ 本机转发程序 ←→ 桌面应用后台
+                  └─ 最终回复 → 润色网关
 ```
 
-转发程序在一轮对话结束时取得完整的最终回答，并调用一次 Gemini。收到润色稿后再把它发给桌面窗口。调用失败或超时时，窗口显示 Codex 原稿和失败提示。
+转发程序在一轮对话结束时把最终回复发给润色网关，再把收到的润色稿发给桌面窗口。调用失败或超时时，窗口显示原稿和失败提示。
 
-转发程序处理的是本次发给桌面窗口的回答。对话历史由官方 Codex App Server 保存，重新打开历史时会读取其中保存的版本。
+桌面应用后台保存对话历史。重新打开历史时，桌面窗口会读取后台保存的版本。
 
 ## 安装
 
-需要 Windows 版 ChatGPT 桌面应用及其 Codex 后台、PowerShell 7、Node.js 和 npm，以及一个能调用 Gemini 的 OpenAI 兼容网关。
+需要 Windows 版 ChatGPT 桌面应用及其后台、PowerShell 7、Node.js 和 npm，以及支持所选模型且兼容 OpenAI Chat Completions 接口的网关。
 
 在工具目录中安装依赖。
 
@@ -23,36 +23,46 @@ ChatGPT 桌面窗口 ←→ 本机转发程序 ←→ 官方 Codex App Server
 npm.cmd ci --ignore-scripts
 ```
 
-## 配置 Gemini
+## 配置
 
-润色脚本默认请求 `http://localhost:4141/v1/chat/completions`。使用其他网关时，在 `gemini-polish.ps1` 中设置 `$gatewayEndpoint`，并准备该网关的 API Key 和模型名。
+在工具目录编辑 `config.json`。转发程序每次开始润色前读取最新的模型和网关配置。端口、启动模式和历史目录在重新启动润色工具后生效。
 
-在运行工具的 Windows 用户下执行下面的命令，生成受 Windows DPAPI 保护的配置。
-
-```powershell
-& {
-    $apiKey = Read-Host 'Gemini API Key' -AsSecureString
-    $settings = @{
-        apiKey = [PSCredential]::new('Gemini polish', $apiKey).GetNetworkCredential().Password
-        model = (Read-Host 'Gemini 模型名')
-    } | ConvertTo-Json -Compress
-    ConvertFrom-SecureString -SecureString (ConvertTo-SecureString -String $settings -AsPlainText -Force)
+```json
+{
+  "relayPort": 45141,
+  "backendPort": 0,
+  "relayOnly": false,
+  "historyDirectory": "../../reply-polish-history",
+  "gemini": {
+    "endpoint": "http://localhost:4141/v1/chat/completions",
+    "model": "填写网关支持的模型名",
+    "timeoutSeconds": 30,
+    "instructionParagraphs": [
+      "用自然、易懂的中文润色 draft，保留事实、结论、代码和 Markdown 格式。",
+      "使用 context 理解前文，只输出润色后的 draft。"
+    ],
+    "apiKey": "填入网关的 API Key"
+  }
 }
 ```
 
-把命令输出填入 `start-codex-with-polish.ps1` 中 `ConvertTo-SecureString -String '...'` 的单引号内。启动脚本在运行时解密配置，为润色子进程提供 API Key 和模型名。更换 Windows 用户或机器时，在目标环境重新生成配置。
+`relayPort` 是桌面窗口连接的端口。`backendPort` 是应用后台的端口，填 `0` 时自动分配。`relayOnly` 为 `true` 时只启动转发程序和应用后台。`historyDirectory` 的相对路径以工具目录为起点。已有润色记录时，沿用当前的记录目录就能续接会话。
+
+润色配置中的 `timeoutSeconds` 控制从发出网关请求到读完回复的等待时间。`instructionParagraphs` 中的每项对应一段润色指令。
+
+`apiKey` 保存网关的原始 API Key。转发程序从配置读取该值，并用它向网关验证身份。
 
 ## 启动
 
-启动 Gemini 网关，退出已打开的 ChatGPT，然后在工具目录运行。
+启动润色网关，退出已打开的桌面应用，然后在工具目录运行。
 
 ```powershell
-pwsh.exe -NoProfile -File .\start-codex-with-polish.ps1
+pwsh.exe -NoProfile -File .\start-with-polish.ps1
 ```
 
-脚本会启动官方 Codex App Server 和本机转发程序，再打开 ChatGPT。终端显示 `Codex relay listening at ws://127.0.0.1:45141` 后，可以在桌面窗口中使用 Codex。
+脚本会启动应用后台和本机转发程序，再打开桌面窗口。终端显示 `Reply relay listening at ws://127.0.0.1:45141` 后，可以在桌面窗口继续对话。
 
-默认转发端口为 `45141`，可用 `-RelayPort` 修改。`-RelayOnly` 只启动转发程序和官方 Codex 后台，单独启动的 ChatGPT 进程需要通过 `CODEX_APP_SERVER_WS_URL` 指向终端显示的地址。
+`-RelayPort` 和 `-RelayOnly` 可以覆盖本次启动的对应配置。只启动转发程序和应用后台时，需要用桌面应用指定的 `CODEX_APP_SERVER_WS_URL` 环境变量，将单独启动的桌面应用连接到终端显示的地址。
 
 ## 终端输出
 
@@ -63,16 +73,16 @@ pwsh.exe -NoProfile -File .\start-codex-with-polish.ps1
 --- 润色前 ---
 原稿正文
 --- 润色后 ---
-Gemini 返回的正文
+润色网关返回的正文
 ```
 
-失败时，终端显示 `[Gemini polish] failed | timestamp=...`。若桌面仍能收到原稿，可以先核对 Gemini 网关地址、API Key 和模型名。
+失败时，终端显示 `[Reply polish] failed | timestamp=...` 和失败原因。
 
 ## 文件
 
 | 文件 | 用途 |
 |---|---|
-| `start-codex-with-polish.ps1` | 加载 Gemini 配置并启动转发程序和桌面应用。 |
-| `codex-polish-relay.cjs` | 转发桌面消息，在最终回答显示前调用润色脚本。 |
-| `gemini-polish.ps1` | 向 Gemini 网关发送原稿并返回润色稿。 |
+| `config.json` | 保存端口、启动方式、历史目录和润色配置。 |
+| `start-with-polish.ps1` | 读取本机配置并启动转发程序和桌面应用。 |
+| `reply-polish-relay.cjs` | 转发桌面消息，在显示最终回复前请求润色。 |
 | `package.json`、`package-lock.json` | 声明和锁定 Node.js 依赖。 |
