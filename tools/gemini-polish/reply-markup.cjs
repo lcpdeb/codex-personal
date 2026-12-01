@@ -9,10 +9,26 @@ const textContainers = new Set([
     'paragraph', 'atxHeadingText', 'setextHeadingText', 'tableContent',
     'labelText', 'strongText', 'emphasisText', 'strikethroughText'
 ]);
-const inlineProtection = new Map([['codeText', { syntax: 'CODE' }], ['link', { syntax: 'LINK' }]]);
-const emphasisSequences = new Set(['strongSequence', 'emphasisSequence', 'strikethroughSequence']);
+const inlineProtection = new Map([
+    ['codeText', { syntax: 'CODE' }],
+    ['link', { syntax: 'LINK' }],
+    ['image', { syntax: 'IMAGE' }]
+]);
+const emphasisSyntaxByTokenType = new Map([
+    ['strongSequence', 'BOLD'],
+    ['emphasisSequence', 'ITALIC'],
+    ['strikethroughSequence', 'STRIKETHROUGH']
+]);
+const paragraphContainers = new Set(['blockQuote', 'listOrdered', 'listUnordered']);
+const paragraphLayoutTokens = new Set([
+    'content', 'paragraph', 'lineEnding', 'lineEndingBlank',
+    'linePrefix', 'lineSuffix', 'hardBreakEscape', 'hardBreakTrailing'
+]);
+const paragraphLineBreak = /^[ \t]*\\?(?:\r\n|[\r\n])[ \t]*$/;
 const literalTextToken = /^(?:data$|escapeMarker$|character(?:Escape|Reference))/;
-const placeholderSeparator = /(⟦[^⟦⟧]*⟧)/u;
+const inlineCodeMarker = '⟦CODE⟧';
+// A pair is one protected piece. A lone CODE marker stays in the text and fails validation.
+const placeholderSeparator = /(⟦CODE⟧[\s\S]*?⟦CODE⟧|⟦(?!CODE⟧)[^⟦⟧]*⟧)/u;
 const placeholderBracket = /[⟦⟧]/u;
 const numberPattern = /[+\-−]?\p{Nd}+(?:[.,，．]\p{Nd}+)*(?:[eE][+\-−]?\p{Nd}+)?[%％]?/gu;
 
@@ -66,8 +82,19 @@ function codexAnnotations(source) {
 }
 
 function markupStructure(events) {
-    return events.filter(([, { type }]) => !literalTextToken.test(type))
-        .map(([direction, { type }]) => direction + ':' + type).join(' ');
+    const structure = [];
+    let containerDepth = 0;
+    for (const [direction, { type }] of events) {
+        if (paragraphContainers.has(type)) {
+            containerDepth += direction === 'enter' ? 1 : -1;
+        }
+        // Line breaks and paragraph boundaries can change in ordinary prose.
+        if (literalTextToken.test(type) || (containerDepth === 0 && paragraphLayoutTokens.has(type))) {
+            continue;
+        }
+        structure.push(direction + ':' + type);
+    }
+    return structure.join(' ');
 }
 
 async function prepareReply(original) {
@@ -80,8 +107,9 @@ async function prepareReply(original) {
         return span;
     });
     const draft = [];
+    const hasEditableText = parts.some((part) => part.kind === 'fragment' && part.draftText !== undefined);
     for (const part of parts) {
-        if (part.kind === 'fragment' && part.draftText !== undefined) {
+        if (hasEditableText && part.draftText !== undefined) {
             part.id = draft.length + 1;
             draft.push({ id: part.id, text: part.draftText });
         }
@@ -95,16 +123,21 @@ function collectSpans(original, events) {
     const spans = [];
     const parents = [];
     const editableLinkEnds = new WeakMap();
-    let paragraph;
-    for (const [direction, token] of events) {
+    let inlineSpans;
+    let inlineCodeText = '';
+    for (const [direction, token, context] of events) {
         const { type } = token;
+        const isTableCell = type === 'tableContent';
         const start = offsetOf(token.start);
         const end = offsetOf(token.end);
         if (direction === 'enter') {
-            if (type === 'paragraph') {
-                paragraph = [];
+            if (type === 'paragraph' || isTableCell) {
+                inlineSpans = [];
             }
-            else if (type === 'labelText' && !paragraph && !parents.some(isImage)) {
+            else if (type === 'codeText') {
+                inlineCodeText = '';
+            }
+            else if (type === 'labelText' && !inlineSpans && !parents.some(isImage)) {
                 // Micromark wraps labelText in a label inside the link.
                 const link = parents.at(-2);
                 if (original[offsetOf(link.end) - 1] === ')') {
@@ -117,15 +150,49 @@ function collectSpans(original, events) {
         }
 
         parents.pop();
-        if (type === 'paragraph') {
-            spans.push(prepareParagraph(original, { start, end, spans: paragraph }));
-            paragraph = undefined;
+        if (parents.at(-1)?.type === 'codeText') {
+            if (type === 'codeTextData') {
+                inlineCodeText += context.sliceSerialize(token);
+            }
+            else if (type === 'lineEnding') {
+                inlineCodeText += ' ';
+            }
             continue;
         }
-        const isEmphasisSequence = emphasisSequences.has(type);
-        const protection = paragraph && (token.polishProtection ?? inlineProtection.get(type));
+        if (type === 'codeFenced' || type === 'codeIndented') {
+            const previous = spans.at(-1);
+            if (previous?.canReflow && previous.draftText !== undefined &&
+                /^[ \t\r\n]*$/.test(original.slice(previous.end, start))) {
+                previous.codeCount += 1;
+                const placeholder = '⟦CODE_' + previous.codeCount + '⟧';
+                // Keep the original gap and code together, even if the model moves the line break.
+                previous.template.push({
+                    kind: 'protected', syntax: 'CODE', codeBlock: true, placeholder,
+                    raw: original.slice(previous.end, end)
+                }, { kind: 'fixedSpace', raw: '' });
+                previous.draftText += '\n' + placeholder;
+                previous.end = end;
+            }
+            else {
+                // A block outside an editable paragraph has its own fragment ID.
+                spans.push({ kind: 'literal', start, end, draftText: '⟦CODE_1⟧' });
+            }
+            continue;
+        }
+        if (type === 'paragraph' || isTableCell) {
+            const canReflow = !isTableCell && !parents.some((parent) => paragraphContainers.has(parent.type));
+            if (inlineSpans.length) {
+                for (const part of collectInlineFragments(original, { start, end, spans: inlineSpans, canReflow, isTableCell })) {
+                    spans.push(part);
+                }
+            }
+            inlineSpans = undefined;
+            continue;
+        }
+        const emphasisSyntax = emphasisSyntaxByTokenType.get(type);
+        const protection = inlineSpans && (token.polishProtection ?? inlineProtection.get(type));
         const prose = type === 'data' && textContainers.has(parents.at(-1)?.type);
-        if (!(isEmphasisSequence || protection || prose) || parents.some(isImage)) {
+        if (!(emphasisSyntax || protection || prose) || parents.some(isImage)) {
             continue;
         }
         const link = parents.findLast((parent) => parent.type === 'link');
@@ -133,18 +200,22 @@ function collectSpans(original, events) {
         if (editableEnd === undefined) {
             continue;
         }
-        const target = paragraph ?? spans;
-        if (isEmphasisSequence) {
+        const target = inlineSpans ?? spans;
+        if (emphasisSyntax) {
             const emphasisBoundary = start === offsetOf(parents.at(-1).start) ? 'opening' : 'closing';
-            target.push({ kind: 'literal', start, end, emphasisBoundary });
+            target.push({ kind: 'literal', start, end, syntax: emphasisSyntax, emphasisBoundary });
         }
         else if (protection) {
-            target.push({ kind: 'literal', start, end, ...protection });
+            const piece = { kind: 'literal', start, end, ...protection };
+            if (type === 'codeText') {
+                piece.codeText = inlineCodeText;
+            }
+            target.push(piece);
         }
         else {
             const source = original.slice(start, Math.min(end, editableEnd));
             const text = source.trim();
-            if (/\p{L}/u.test(text) || (paragraph && text.includes('。'))) {
+            if (text && (inlineSpans || /\p{L}/u.test(text))) {
                 const textStart = start + source.indexOf(text);
                 target.push({ kind: 'text', start: textStart, end: textStart + text.length });
             }
@@ -155,24 +226,64 @@ function collectSpans(original, events) {
 
 function* sourcePieces(original, spans, cursor = 0, end = original.length) {
     for (const { start, end: spanEnd, ...piece } of spans) {
-        yield { kind: 'literal', raw: original.slice(cursor, start) };
-        yield { ...piece, raw: original.slice(start, spanEnd) };
+        yield { kind: 'literal', start: cursor, end: start, raw: original.slice(cursor, start) };
+        yield { ...piece, start, end: spanEnd, raw: original.slice(start, spanEnd) };
         cursor = spanEnd;
     }
-    yield { kind: 'literal', raw: original.slice(cursor, end) };
+    yield { kind: 'literal', start: cursor, end, raw: original.slice(cursor, end) };
 }
 
-function prepareParagraph(original, { spans, start, end }) {
+function* collectInlineFragments(original, { spans, start, end, canReflow, isTableCell }) {
+    let fragmentPieces = [];
+    for (const piece of sourcePieces(original, spans.sort(byStart), start, end)) {
+        if (piece.kind === 'text' || piece.syntax) {
+            fragmentPieces.push(piece);
+            continue;
+        }
+        const foldsToSpace = canReflow && paragraphLineBreak.test(piece.raw);
+        if (horizontalWhitespace.test(piece.raw) || foldsToSpace) {
+            if (fragmentPieces.length && piece.raw) {
+                fragmentPieces.push({ ...piece, foldsToSpace });
+            }
+            continue;
+        }
+
+        if (isTableCell) {
+            // Preserve other inline syntax without splitting the cell into several draft items.
+            fragmentPieces.push({ ...piece, syntax: 'MARKUP' });
+            continue;
+        }
+        // Unrecognized Markdown stays in the original between editable fragments.
+        if (fragmentPieces.length) {
+            yield prepareParagraph(fragmentPieces, canReflow);
+            fragmentPieces = [];
+        }
+    }
+    if (fragmentPieces.length) {
+        yield prepareParagraph(fragmentPieces, canReflow);
+    }
+}
+
+function prepareParagraph(pieces, canReflow) {
+    // Whitespace at a fragment boundary stays with the surrounding original.
+    while (pieces.at(-1).kind === 'literal' && !pieces.at(-1).syntax) {
+        pieces.pop();
+    }
     const template = [{ kind: 'text', raw: '' }];
     const placeholderCounts = new Map();
-    for (const piece of sourcePieces(original, spans.sort(byStart), start, end)) {
-        const { raw, kind, syntax = 'MARKUP', preserveBlankSlots, emphasisBoundary } = piece;
+    for (const { raw, kind, syntax, codeText, preserveBlankSlots, emphasisBoundary, foldsToSpace } of pieces) {
         const slot = template.at(-1);
-        if (kind === 'text') {
-            slot.kind = 'text';
+        if (kind === 'text' || horizontalWhitespace.test(raw)) {
+            if (kind === 'text') {
+                slot.kind = 'text';
+            }
             slot.raw += raw;
+            if (slot.draftRaw !== undefined) {
+                slot.draftRaw += raw;
+            }
         }
-        else if (horizontalWhitespace.test(raw)) {
+        else if (foldsToSpace) {
+            slot.draftRaw = (slot.draftRaw ?? slot.raw) + ' ';
             slot.raw += raw;
         }
         else {
@@ -182,26 +293,40 @@ function prepareParagraph(original, { spans, start, end }) {
             if (emphasisBoundary === 'opening') {
                 slot.preserveTrailingSpace = true;
             }
-            if (syntax === 'CODE' && template.at(-2)?.syntax === 'CODE' && horizontalWhitespace.test(slot.raw)) {
-                slot.codeSeparator = slot.raw;
+            const draftSlotText = slot.draftRaw ?? slot.raw;
+            if (syntax === 'CODE' && template.at(-2)?.syntax === 'CODE' && horizontalWhitespace.test(draftSlotText)) {
+                slot.codeSeparator = draftSlotText;
             }
-            const number = (placeholderCounts.get(syntax) ?? 0) + 1;
-            placeholderCounts.set(syntax, number);
-            const placeholder = '⟦' + syntax + '_' + number + '⟧';
-            template.push({ kind: 'protected', raw, placeholder, syntax }, {
+            let placeholder;
+            if (emphasisBoundary) {
+                placeholder = '⟦' + syntax + '⟧';
+            }
+            else {
+                const number = (placeholderCounts.get(syntax) ?? 0) + 1;
+                placeholderCounts.set(syntax, number);
+                placeholder = codeText === undefined
+                    ? '⟦' + syntax + '_' + number + '⟧'
+                    : inlineCodeMarker + codeText + inlineCodeMarker;
+            }
+            template.push({ kind: codeText === undefined ? 'protected' : 'inlineCode', raw, placeholder, syntax }, {
                 kind: preserveBlankSlots ? 'fixedSpace' : 'text',
                 raw: '',
                 preserveLeadingSpace: emphasisBoundary === 'closing'
             });
         }
     }
-    const prose = spans.filter((span) => span.kind === 'text');
-    const eligible = (prose.length || spans.some((span) => span.onlyAnnotationOnLine)) &&
-        !prose.some(({ start, end }) => placeholderBracket.test(original.slice(start, end)));
+    const prose = pieces.filter((piece) => piece.kind === 'text');
+    const hasPolishableText = prose.some(({ raw }) => /[\p{L}。]/u.test(raw));
+    const eligible = (hasPolishableText || pieces.some((piece) => piece.onlyAnnotationOnLine)) &&
+        !prose.some(({ raw }) => placeholderBracket.test(raw)) &&
+        !pieces.some(({ codeText }) => codeText?.includes(inlineCodeMarker));
     const draftText = eligible
-        ? template.map((piece) => piece.kind === 'protected' ? piece.placeholder : piece.raw).join('')
+        ? template.map((piece) => piece.placeholder ?? piece.draftRaw ?? piece.raw).join('')
         : undefined;
-    return { kind: 'fragment', start, end, template, draftText, paragraph: true };
+    return {
+        kind: 'fragment', start: pieces[0].start, end: pieces.at(-1).end, template, draftText,
+        paragraph: true, canReflow, codeCount: placeholderCounts.get('CODE') ?? 0
+    };
 }
 
 function fillPiece(part, textById) {
@@ -210,8 +335,11 @@ function fillPiece(part, textById) {
     }
     const { id, template, draftText, paragraph } = part;
     const text = textById.get(id);
-    if (text === undefined || text === draftText) {
+    if (text === undefined) {
         return template;
+    }
+    if (text === draftText) {
+        return template.map((piece) => piece.draftRaw === undefined ? piece : { ...piece, raw: piece.draftRaw });
     }
     const chunks = paragraph ? text.split(placeholderSeparator) : [text];
     if (chunks.length !== template.length) {
@@ -219,8 +347,15 @@ function fillPiece(part, textById) {
     }
     const filled = [];
     for (const [index, piece] of template.entries()) {
-        const chunk = chunks[index];
+        const chunk = template[index + 1]?.codeBlock ? chunks[index].trimEnd() : chunks[index];
         switch (piece.kind) {
+            case 'inlineCode':
+                if (!chunk.startsWith(inlineCodeMarker)) {
+                    return template;
+                }
+                // The model can read the code. Only the original Markdown is written back.
+                filled.push(piece);
+                break;
             case 'protected':
                 if (chunk !== piece.placeholder) {
                     return template;
@@ -259,21 +394,27 @@ async function restoreReply(original, { draft, parts, structure }, polished) {
         return { failureReason: '润色稿必须返回与原稿数量相同的文字片段' };
     }
     const textById = new Map(draft.map(({ id }) => [id, null]));
+    const reflowFragmentIds = new Set(parts.filter((part) => part.canReflow).map((part) => part.id));
     for (const fragment of polished) {
         const text = fragment?.text;
-        const trimmed = typeof text === 'string' ? text.trim() : '';
-        if (!trimmed || textById.get(fragment.id) !== null || /[\r\n\u2028\u2029\0]/.test(text)) {
-            return { failureReason: '润色稿含有无效或重复的片段编号，或片段正文不是单行纯文本' };
+        const trimmed = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
+        if (!trimmed || textById.get(fragment.id) !== null || /[\u2028\u2029\0]/.test(text)) {
+            return { failureReason: '润色稿含有无效或重复的片段编号，或片段正文无效' };
+        }
+        if (trimmed.includes('\n') && !reflowFragmentIds.has(fragment.id)) {
+            return { failureReason: '润色稿在需要保持单行的片段中加入了换行' };
         }
         textById.set(fragment.id, trimmed);
     }
     const pieces = Array.from(sourcePieces(original, parts)).flatMap((piece) => fillPiece(piece, textById));
     const restored = pieces.map(({ raw }) => raw).join('');
     const events = await parseMarkup(restored);
+    let failureReason;
     if (markupStructure(events) !== structure) {
-        return { failureReason: '润色稿改变了原稿的 Markdown 结构' };
+        failureReason = '润色稿改变了原稿的 Markdown 结构';
     }
-    return { text: await formatReplyForDisplay(restored, parseMarkup) };
+    const text = await formatReplyForDisplay(restored, parseMarkup);
+    return { restored, text, failureReason };
 }
 
 module.exports = { prepareReply, restoreReply };

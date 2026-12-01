@@ -113,8 +113,8 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages)
 
     const fail = (reason) =>
     {
-        console.error(`[Reply polish] failed | timestamp=${new Date().toISOString()} | reason=${reason}`);
-        return `${original}\n\n润色失败。${reason}。以上为原稿。`;
+        logPolishResult(reason);
+        return originalWithFailure(reason);
     };
     const invalidEndpoint = '润色配置的 endpoint 必须是完整的 HTTP 或 HTTPS 地址';
     const configFailure = (detail) => fail(`读取润色配置失败（config.json：${detail}）`);
@@ -159,7 +159,7 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages)
     }
 
     const prepared = await prepareReply(original);
-    let text = original;
+    let polishResult = { text: original };
     if (prepared.draft.length > 0)
     {
         let context;
@@ -174,6 +174,7 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages)
 
         const request = new AbortController();
         const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeoutSeconds * 1000), request.signal]);
+        let rawPolishText;
         try
         {
             const response = await fetch(endpoint, {
@@ -202,38 +203,50 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages)
             }
 
             const choice = (await response.json())?.choices?.[0];
-            const polished = choice?.message?.content;
-            if (!hasText(polished) || choice.finish_reason === 'length')
+            rawPolishText = choice?.message?.content;
+            if (!hasText(rawPolishText))
             {
                 return fail('润色网关未返回完整的正文');
             }
-            const fenced = /^```json[ \t]*\r?\n(\s*\[[\s\S]*\]\s*)\r?\n```$/i.exec(polished.trim());
-            const result = await restoreReply(original, prepared, JSON.parse(fenced?.[1] ?? polished));
-            if (result.failureReason)
+            if (choice.finish_reason === 'length')
             {
-                return fail(result.failureReason);
+                polishResult = { failureReason: '润色网关未返回完整的正文' };
             }
-            text = result.text;
-            console.error(`[${new Date().toISOString()}]\n--- 润色前 ---\n${original}\n--- 润色后 ---\n${text}`);
+            else
+            {
+                const fenced = /^```json[ \t]*\r?\n(\s*\[[\s\S]*\]\s*)\r?\n```$/i.exec(rawPolishText.trim());
+                const fragments = JSON.parse(fenced?.[1] ?? rawPolishText);
+                polishResult = await restoreReply(original, prepared, fragments);
+            }
         }
         catch (error)
         {
+            let failureReason;
             if (signal.aborted)
             {
-                const reason = signal.reason.name === 'TimeoutError'
+                failureReason = signal.reason.name === 'TimeoutError'
                     ? `润色网关请求超时（${timeoutSeconds} 秒）`
                     : '润色网关请求已取消';
-                return fail(reason);
             }
-            if (error instanceof SyntaxError)
+            else if (error instanceof SyntaxError)
             {
-                return fail('润色网关返回的 JSON 格式无效');
+                failureReason = '润色网关返回的 JSON 格式无效';
             }
-            const networkCode = error.cause?.code;
-            return fail(networkCode ? `润色网关请求失败（${networkCode}）` : '润色网关请求失败');
+            else
+            {
+                const networkCode = error.cause?.code;
+                failureReason = networkCode ? `润色网关请求失败（${networkCode}）` : '润色网关请求失败';
+            }
+            if (!hasText(rawPolishText))
+            {
+                return fail(failureReason);
+            }
+            polishResult = { failureReason };
         }
+        logPolishResult(polishResult.failureReason, polishResult.restored ?? rawPolishText);
     }
 
+    let historyNotice = '';
     try
     {
         await savePolishHistory(directory, turnFile, {
@@ -243,9 +256,38 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages)
     }
     catch (error)
     {
-        return `${text}\n\n${historyFailure('save', error)}`;
+        historyNotice = `\n\n${historyFailure('save', error)}`;
     }
-    return text;
+    if (polishResult.failureReason)
+    {
+        return originalWithFailure(polishResult.failureReason) + historyNotice;
+    }
+    return polishResult.text + historyNotice;
+
+    function originalWithFailure(reason)
+    {
+        return `${original}\n\n润色失败。${reason}。以上为原稿。`;
+    }
+
+    function logPolishResult(failureReason, draftText)
+    {
+        const timestamp = new Date().toISOString();
+        let heading;
+        if (failureReason)
+        {
+            heading = `[Reply polish] failed | timestamp=${timestamp} | reason=${failureReason}`;
+        }
+        else
+        {
+            heading = `[${timestamp}] Markdown 校验通过`;
+        }
+        const lines = [heading];
+        if (hasText(draftText))
+        {
+            lines.push('--- 润色前 ---', original, '--- 润色后 ---', draftText);
+        }
+        console.error(lines.join('\n'));
+    }
 }
 
 function connectDesktop(frontend, backendUrl, backendToken)
