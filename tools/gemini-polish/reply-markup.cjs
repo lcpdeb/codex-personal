@@ -1,120 +1,115 @@
-const annotationLine = /^[ \t]*:codex-annotation\{index="\d+"(?:[ \t]+id="[^"\r\n]+")?\}[ \t]*(?=\r?$)/gm;
+const { isDeepStrictEqual } = require('node:util');
+
 const linkLineNumber = /\((?:line[ \t]+\d+|第[ \t]*\d+[ \t]*行)\)(?=[ \t]*$)/i;
 const chinesePunctuation = '，。！？；：、';
-const leadingEmphasisEdge = new RegExp('^[ \\t' + chinesePunctuation + ']+');
-const trailingEmphasisEdge = new RegExp('[ \\t' + chinesePunctuation + ']+$');
+const horizontalWhitespace = /^[ \t]*$/;
+const openingEdge = new RegExp('^[ \\t' + chinesePunctuation + ']+');
+const closingEdge = new RegExp('[ \\t' + chinesePunctuation + ']+$');
 const textContainers = new Set([
     'paragraph', 'atxHeadingText', 'setextHeadingText', 'tableContent',
     'labelText', 'strongText', 'emphasisText', 'strikethroughText'
 ]);
-const literalTextTokens = new Set([
-    'data', 'characterEscape', 'escapeMarker', 'characterEscapeValue',
-    'characterReference', 'characterReferenceMarker', 'characterReferenceMarkerNumeric',
-    'characterReferenceMarkerHexadecimal', 'characterReferenceValue', 'characterReferenceMarkerSemi'
-]);
+const inlineProtection = new Map([['codeText', { syntax: 'CODE' }], ['link', { syntax: 'LINK' }]]);
+const emphasisWidths = new Map([['strongText', 2], ['emphasisText', 1]]);
+const literalTextToken = /^(?:data$|escapeMarker$|character(?:Escape|Reference))/;
 const placeholderSeparator = /(⟦[^⟦⟧]*⟧)/u;
 const placeholderBracket = /[⟦⟧]/u;
 const numberPattern = /[+\-−]?\p{Nd}+(?:[.,，．]\p{Nd}+)*(?:[eE][+\-−]?\p{Nd}+)?[%％]?/gu;
 
-function escapeMarkdownText(text)
-{
-    return text.replace(/[!-/:-@[-`{-~]/g, '\\$&');
-}
+const byStart = (first, second) => first.start - second.start;
+const isImage = (token) => token.type === 'image';
 
-async function parseMarkup(text)
-{
+const escapeMarkdownText = (text) => text.replace(/[!-/:-@[-`{-~]/g, '\\$&');
+
+async function parseMarkup(text) {
     const { parse, postprocess, preprocess } = await import('micromark');
     const { gfm } = await import('micromark-extension-gfm');
-    return postprocess(parse({ extensions: [gfm()] }).document().write(preprocess()(text, undefined, true)));
+    const parser = parse({ extensions: [gfm(), codexAnnotations(text)] });
+    return postprocess(parser.document().write(preprocess()(text, undefined, true)));
 }
 
-function markupStructure(events)
-{
-    return events
-        .filter(([, { type }]) => !literalTextTokens.has(type))
-        .map(([direction, { type }]) => direction + ':' + type)
-        .join(' ');
-}
+function codexAnnotations(source) {
+    const marker = /:codex-annotation\{index="\d+"(?:[ \t]+id="[^"\r\n]+")?\}/y;
+    const bomLength = Number(source.startsWith('\uFEFF'));
+    const colon = ':'.charCodeAt(0);
+    return { text: { [colon]: { name: 'codexAnnotation', tokenize } } };
 
-function prepareParagraph(original, paragraph, annotations)
-{
-    const editableParts = paragraph.parts.filter(({ link }) => !link);
-    const textParts = editableParts.filter(({ text }) => text !== undefined);
-    const emphasisMarkers = editableParts.filter(({ opening }) => opening !== undefined)
-        .sort((first, second) => first.start - second.start);
-    const part = { start: paragraph.start, end: paragraph.end, emphasisMarkers };
-    const hasAnnotation = annotations.some((match) =>
-        paragraph.start < match.index + match[0].length && match.index < paragraph.end);
-    if ((!hasAnnotation && textParts.length === 0) || textParts.some(({ text }) => placeholderBracket.test(text)))
-    {
-        return part;
+    function tokenize(effects, ok, nok) {
+        const context = this;
+        const start = context.now().offset + bomLength;
+        marker.lastIndex = start;
+        if (!marker.test(source)) {
+            return nok;
+        }
+        const end = marker.lastIndex;
+        const lineStart = Math.max(source.lastIndexOf('\n', start - 1), source.lastIndexOf('\r', start - 1)) + 1;
+        const onlyAnnotationOnLine = horizontalWhitespace.test(source.slice(Math.max(lineStart, bomLength), start)) &&
+            /^[ \t]*(?=[\r\n]|$)/.test(source.slice(end));
+        effects.enter('codexAnnotation', {
+            polishProtection: { syntax: 'ANNOTATION', preserveBlankSlots: true, onlyAnnotationOnLine }
+        });
+        return consumeMarker;
+
+        function consumeMarker(code) {
+            if (context.now().offset + bomLength === end) {
+                effects.exit('codexAnnotation');
+                return ok(code);
+            }
+            // A Markdown container such as a table cell can end inside the raw match.
+            if (code === null) {
+                return nok(code);
+            }
+            effects.consume(code);
+            return consumeMarker;
+        }
     }
-
-    const placeholders = [];
-    const countByKind = { CODE: 0, LINK: 0, MARKUP: 0 };
-    const protect = (raw, kind, opening) =>
-    {
-        placeholders.push({ raw, opening });
-        countByKind[kind]++;
-        return '⟦' + kind + '_' + countByKind[kind] + '⟧';
-    };
-    const appendGap = (start, end) =>
-    {
-        // Keep annotation lines and their line breaks in the protected Markdown gaps.
-        const raw = original.slice(start, end);
-        return /^[ \t]*$/.test(raw) ? raw : protect(raw, 'MARKUP');
-    };
-    const spans = [...editableParts, ...paragraph.protectedParts].sort((first, second) => first.start - second.start);
-    let text = '';
-    let copiedUntil = paragraph.start;
-    for (const span of spans)
-    {
-        text += appendGap(copiedUntil, span.start);
-        text += span.text ?? protect(original.slice(span.start, span.end), span.kind ?? 'MARKUP', span.opening);
-        copiedUntil = span.end;
-    }
-    text += appendGap(copiedUntil, paragraph.end);
-    return { ...part, text, placeholders };
 }
 
-async function prepareReply(original)
-{
+function markupStructure(events) {
+    return events.filter(([, { type }]) => !literalTextToken.test(type))
+        .map(([direction, { type }]) => direction + ':' + type).join(' ');
+}
+
+async function prepareReply(original) {
     const events = await parseMarkup(original);
-    const bomLength = original.charCodeAt(0) === 0xfeff ? 1 : 0;
-    const annotations = [...original.matchAll(annotationLine)];
+    const parts = collectSpans(original, events).sort(byStart).map((span) => {
+        if (span.kind === 'text') {
+            const raw = original.slice(span.start, span.end);
+            return { ...span, kind: 'fragment', template: [{ kind: 'text', raw }], draftText: raw, paragraph: false };
+        }
+        return span;
+    });
+    const draft = [];
+    for (const part of parts) {
+        if (part.kind === 'fragment' && part.draftText !== undefined) {
+            part.id = draft.length + 1;
+            draft.push({ id: part.id, text: part.draftText });
+        }
+    }
+    return { draft, parts, structure: markupStructure(events) };
+}
+
+function collectSpans(original, events) {
+    const bomLength = Number(original.startsWith('\uFEFF'));
+    const offsetOf = ({ offset }) => offset + bomLength;
+    const spans = [];
     const parents = [];
-    const inlineLinks = new Set();
-    const labelLineNumbers = new Map();
-    const ranges = [];
-    const paragraphs = [];
+    const editableLinkEnds = new WeakMap();
     let paragraph;
-    let imageDepth = 0;
-    for (const [direction, token] of events)
-    {
+    for (const [direction, token] of events) {
         const { type } = token;
-        const start = token.start.offset + bomLength;
-        const end = token.end.offset + bomLength;
-        if (direction === 'enter')
-        {
-            if (type === 'paragraph')
-            {
-                paragraph = { start, end, parts: [], protectedParts: [] };
-                paragraphs.push(paragraph);
+        const start = offsetOf(token.start);
+        const end = offsetOf(token.end);
+        if (direction === 'enter') {
+            if (type === 'paragraph') {
+                paragraph = [];
             }
-            if (type === 'image')
-            {
-                imageDepth++;
-            }
-            if (type === 'resource' && parents.at(-1)?.type === 'link')
-            {
-                inlineLinks.add(parents.at(-1));
-            }
-            if (type === 'labelText')
-            {
-                const lineNumber = linkLineNumber.exec(original.slice(start, end));
-                if (lineNumber)
-                {
-                    labelLineNumbers.set(token, start + lineNumber.index);
+            else if (type === 'labelText' && !paragraph && !parents.some(isImage)) {
+                // Micromark wraps labelText in a label inside the link.
+                const link = parents.at(-2);
+                if (original[offsetOf(link.end) - 1] === ')') {
+                    const suffix = original.slice(start, end).search(linkLineNumber);
+                    editableLinkEnds.set(link, suffix < 0 ? end : start + suffix);
                 }
             }
             parents.push(token);
@@ -122,259 +117,198 @@ async function prepareReply(original)
         }
 
         parents.pop();
-        if (type === 'paragraph')
-        {
+        if (type === 'paragraph') {
+            spans.push(prepareParagraph(original, { start, end, spans: paragraph }));
             paragraph = undefined;
-        }
-        if (type === 'image')
-        {
-            imageDepth--;
-        }
-        if (imageDepth > 0 || annotations.some((match) => start < match.index + match[0].length && match.index < end))
-        {
             continue;
         }
-
-        if (paragraph && (type === 'link' || (type === 'codeText' && !parents.some((parent) => parent.type === 'link'))))
-        {
-            paragraph.protectedParts.push({ start, end, kind: type === 'link' ? 'LINK' : 'CODE' });
+        const width = emphasisWidths.get(type);
+        const protection = paragraph && (token.polishProtection ?? inlineProtection.get(type));
+        const prose = type === 'data' && textContainers.has(parents.at(-1)?.type);
+        if (!(width || protection || prose) || parents.some(isImage)) {
+            continue;
         }
-
-        const currentRanges = paragraph?.parts ?? ranges;
-        if (type === 'data' && textContainers.has(parents.at(-1)?.type))
-        {
-            const label = parents.findLast((parent) => parent.type === 'labelText');
-            const endOfText = Math.min(end, labelLineNumbers.get(label) ?? end);
-            const source = original.slice(start, endOfText);
+        const link = parents.findLast((parent) => parent.type === 'link');
+        const editableEnd = link ? editableLinkEnds.get(link) : end;
+        if (editableEnd === undefined) {
+            continue;
+        }
+        const target = paragraph ?? spans;
+        if (width) {
+            target.push({ kind: 'literal', start: start - width, end: start, opening: true },
+                { kind: 'literal', start: end, end: end + width, opening: false });
+        }
+        else if (protection) {
+            target.push({ kind: 'literal', start, end, ...protection });
+        }
+        else {
+            const source = original.slice(start, Math.min(end, editableEnd));
             const text = source.trim();
-            if ((/\p{L}/u.test(text) || (paragraph && text.includes('。'))) && !/[\r\n]/.test(text))
-            {
-                const textStart = start + source.length - source.trimStart().length;
-                const link = parents.findLast((parent) => parent.type === 'link');
-                currentRanges.push({ start: textStart, end: textStart + text.length, text, link });
+            if (/\p{L}/u.test(text) || (paragraph && text.includes('。'))) {
+                const textStart = start + source.indexOf(text);
+                target.push({ kind: 'text', start: textStart, end: textStart + text.length });
             }
         }
-        else if (type === 'strongText' || type === 'emphasisText')
-        {
-            const markerLength = type === 'strongText' ? 2 : 1;
-            const link = parents.findLast((parent) => parent.type === 'link');
-            currentRanges.push(
-                { start: start - markerLength, end: start, opening: true, link },
-                { start: end, end: end + markerLength, opening: false, link }
-            );
-        }
     }
-
-    for (const paragraphRange of paragraphs)
-    {
-        ranges.push(prepareParagraph(original, paragraphRange, annotations));
-    }
-
-    const draft = [];
-    const parts = ranges
-        .filter(({ link }) => !link || inlineLinks.has(link))
-        .sort((first, second) => first.start - second.start);
-    for (const part of parts)
-    {
-        if (part.text !== undefined)
-        {
-            part.id = draft.length + 1;
-            draft.push({ id: part.id, text: part.text });
-        }
-    }
-    return { draft, parts, structure: markupStructure(events) };
+    return spans;
 }
 
-async function formatReply(text, emphasisMarkers)
-{
-    let formatted = '';
-    let copiedUntil = 0;
-    for (let first = 0; first < emphasisMarkers.length;)
-    {
-        const marker = emphasisMarkers[first];
-        let afterRun = first + 1;
-        // Adjacent delimiters such as *** move the punctuation past the entire run.
-        while (afterRun < emphasisMarkers.length && emphasisMarkers[afterRun].opening === marker.opening &&
-            /^[ \t]*$/.test(text.slice(emphasisMarkers[afterRun - 1].end, emphasisMarkers[afterRun].start)))
-        {
-            afterRun++;
-        }
-        const runEnd = emphasisMarkers[afterRun - 1].end;
-        const preceding = text.slice(copiedUntil, marker.start);
-        let trailingPunctuation = '';
-        copiedUntil = runEnd;
-        if (marker.opening)
-        {
-            const edge = leadingEmphasisEdge.exec(text.slice(runEnd, emphasisMarkers[afterRun]?.start))?.[0] ?? '';
-            formatted += preceding + edge.replace(/[ \t]/g, '');
-            copiedUntil += edge.length;
-        }
-        else
-        {
-            const edge = trailingEmphasisEdge.exec(preceding)?.[0] ?? '';
-            formatted += preceding.slice(0, preceding.length - edge.length);
-            trailingPunctuation = edge.replace(/[ \t]/g, '');
-        }
-        for (const delimiter of emphasisMarkers.slice(first, afterRun))
-        {
-            formatted += text.slice(delimiter.start, delimiter.end);
-        }
-        formatted += trailingPunctuation;
-        first = afterRun;
+function* sourcePieces(original, spans, cursor = 0, end = original.length) {
+    for (const { start, end: spanEnd, ...piece } of spans) {
+        yield { kind: 'literal', raw: original.slice(cursor, start) };
+        yield { ...piece, raw: original.slice(start, spanEnd) };
+        cursor = spanEnd;
     }
-    formatted += text.slice(copiedUntil);
+    yield { kind: 'literal', raw: original.slice(cursor, end) };
+}
 
-    const events = await parseMarkup(formatted);
-    const annotations = [...formatted.matchAll(annotationLine)];
-    const bomLength = formatted.charCodeAt(0) === 0xfeff ? 1 : 0;
-    // Insert spaces from right to left so later edits cannot shift earlier offsets.
-    let insertedSpace = false;
-    let imageDepth = 0;
-    let linkDepth = 0;
-    let inParagraph = false;
-    for (let index = events.length - 1; index >= 0; index--)
-    {
+function prepareParagraph(original, { spans, start, end }) {
+    const template = [{ kind: 'text', raw: '' }];
+    const placeholderCounts = new Map();
+    for (const piece of sourcePieces(original, spans.sort(byStart), start, end)) {
+        const { raw, kind, syntax = 'MARKUP', opening, preserveBlankSlots } = piece;
+        const slot = template.at(-1);
+        if (kind === 'text') {
+            slot.kind = 'text';
+            slot.raw += raw;
+        }
+        else if (horizontalWhitespace.test(raw)) {
+            slot.raw += raw;
+        }
+        else {
+            if (preserveBlankSlots && horizontalWhitespace.test(slot.raw)) {
+                slot.kind = 'fixedSpace';
+            }
+            const number = (placeholderCounts.get(syntax) ?? 0) + 1;
+            placeholderCounts.set(syntax, number);
+            const placeholder = '⟦' + syntax + '_' + number + '⟧';
+            template.push({ kind: 'protected', raw, opening, placeholder }, {
+                kind: preserveBlankSlots ? 'fixedSpace' : 'text',
+                raw: ''
+            });
+        }
+    }
+    const prose = spans.filter((span) => span.kind === 'text');
+    const eligible = (prose.length || spans.some((span) => span.onlyAnnotationOnLine)) &&
+        !prose.some(({ start, end }) => placeholderBracket.test(original.slice(start, end)));
+    const draftText = eligible
+        ? template.map((piece) => piece.kind === 'protected' ? piece.placeholder : piece.raw).join('')
+        : undefined;
+    return { kind: 'fragment', start, end, template, draftText, paragraph: true };
+}
+
+function fillPiece(part, textById) {
+    if (part.kind === 'literal') {
+        return [part];
+    }
+    const { id, template, draftText, paragraph } = part;
+    const text = textById.get(id);
+    if (text === undefined || text === draftText) {
+        return template;
+    }
+    const chunks = paragraph ? text.split(placeholderSeparator) : [text];
+    if (chunks.length !== template.length) {
+        return template;
+    }
+    const filled = [];
+    for (const [index, piece] of template.entries()) {
+        const chunk = chunks[index];
+        switch (piece.kind) {
+            case 'protected':
+                if (chunk !== piece.placeholder) {
+                    return template;
+                }
+                filled.push(piece);
+                break;
+            case 'fixedSpace':
+                if (!horizontalWhitespace.test(chunk)) {
+                    return template;
+                }
+                filled.push(piece);
+                break;
+            case 'text':
+                if (paragraph && (placeholderBracket.test(chunk) ||
+                    !isDeepStrictEqual(piece.raw.match(numberPattern), chunk.match(numberPattern)))) {
+                    return template;
+                }
+                filled.push({ kind: 'text', raw: escapeMarkdownText(chunk) });
+                break;
+        }
+    }
+    return filled;
+}
+
+function formatEmphasis(pieces) {
+    // Keep alternating text and formatting runs so each run can update its adjacent text.
+    const runs = [{ raw: '' }];
+    for (const { raw, opening } of pieces) {
+        const previousText = runs.at(-1);
+        const previousRun = runs.at(-2);
+        if (opening === undefined) {
+            previousText.raw += raw;
+        }
+        else if (previousRun?.opening === opening && horizontalWhitespace.test(previousText.raw)) {
+            previousRun.raw += raw;
+            previousText.raw = '';
+        }
+        else {
+            runs.push({ raw, opening }, { raw: '' });
+        }
+    }
+    for (let index = 1; index < runs.length; index += 2) {
+        const run = runs[index];
+        const inside = runs[index + (run.opening ? 1 : -1)];
+        inside.raw = inside.raw.replace(run.opening ? openingEdge : closingEdge, (match) => {
+            const punctuation = match.replace(/[ \t]/g, '');
+            run.raw = run.opening ? punctuation + run.raw : run.raw + punctuation;
+            return '';
+        });
+    }
+    return runs.map(({ raw }) => raw).join('');
+}
+
+function spaceInlineCode(text, events) {
+    const bomLength = Number(text.startsWith('\uFEFF'));
+    const scopeDepth = { paragraph: 0, image: 0, link: 0 };
+    // Work from right to left so insertions preserve the remaining parser offsets.
+    for (let index = events.length - 1; index >= 0; index--) {
         const [direction, { type, start }] = events[index];
-        if (type === 'paragraph')
-        {
-            inParagraph = direction === 'exit';
+        if (Object.hasOwn(scopeDepth, type)) {
+            scopeDepth[type] += direction === 'exit' ? 1 : -1;
         }
-        if (type === 'image')
-        {
-            imageDepth += direction === 'exit' ? 1 : -1;
-        }
-        if (type === 'link')
-        {
-            linkDepth += direction === 'exit' ? 1 : -1;
-        }
-        if (imageDepth === 0 && direction === 'exit' && type === 'codeText' &&
-            (!inParagraph || linkDepth === 0))
-        {
+        else if (type === 'codeText' && direction === 'exit' &&
+            !scopeDepth.image && !(scopeDepth.paragraph && scopeDepth.link)) {
             const codeStart = start.offset + bomLength;
-            if (codeStart > 0 && chinesePunctuation.includes(formatted[codeStart - 1]) &&
-                !annotations.some((match) => codeStart >= match.index && codeStart < match.index + match[0].length))
-            {
-                formatted = formatted.slice(0, codeStart) + ' ' + formatted.slice(codeStart);
-                insertedSpace = true;
+            const preceding = text[codeStart - 1];
+            if (preceding && chinesePunctuation.includes(preceding)) {
+                text = text.slice(0, codeStart) + ' ' + text.slice(codeStart);
             }
         }
     }
-    return { text: formatted, structure: markupStructure(insertedSpace ? await parseMarkup(formatted) : events) };
+    return text;
 }
 
-function restoreParagraph(part, text, originalParagraph)
-{
-    const before = part.text.split(placeholderSeparator);
-    const after = text.split(placeholderSeparator);
-    if (before.length !== after.length)
-    {
-        return;
-    }
-
-    let restored = '';
-    const emphasisMarkers = [];
-    for (let index = 0; index < before.length; index++)
-    {
-        if (index % 2 === 1)
-        {
-            if (before[index] !== after[index])
-            {
-                return;
-            }
-            const { raw, opening } = part.placeholders[(index - 1) / 2];
-            if (opening !== undefined)
-            {
-                emphasisMarkers.push({ opening, start: restored.length, end: restored.length + raw.length });
-            }
-            restored += raw;
-        }
-        else
-        {
-            if (placeholderBracket.test(after[index]) ||
-                JSON.stringify(before[index].match(numberPattern)) !== JSON.stringify(after[index].match(numberPattern)))
-            {
-                return;
-            }
-            restored += escapeMarkdownText(after[index]);
-        }
-    }
-    const originalAnnotations = originalParagraph.match(annotationLine);
-    if (originalAnnotations &&
-        JSON.stringify(originalAnnotations) !== JSON.stringify(restored.match(annotationLine)))
-    {
-        return;
-    }
-    return { text: restored, emphasisMarkers };
-}
-
-async function restoreReply(original, { draft, parts, structure }, polished)
-{
-    if (!Array.isArray(polished) || polished.length !== draft.length)
-    {
+async function restoreReply(original, { draft, parts, structure }, polished) {
+    if (!Array.isArray(polished) || polished.length !== draft.length) {
         return { failureReason: '润色稿必须返回与原稿数量相同的文字片段' };
     }
-
-    const textById = new Map();
-    for (const fragment of polished)
-    {
-        const { id, text } = fragment ?? {};
-        if (!Number.isInteger(id) || id < 1 || id > draft.length || textById.has(id) ||
-            typeof text !== 'string' || !text.trim() || /[\r\n\u2028\u2029\0]/.test(text))
-        {
+    const textById = new Map(draft.map(({ id }) => [id, null]));
+    for (const fragment of polished) {
+        const text = fragment?.text;
+        const trimmed = typeof text === 'string' ? text.trim() : '';
+        if (!trimmed || textById.get(fragment.id) !== null || /[\r\n\u2028\u2029\0]/.test(text)) {
             return { failureReason: '润色稿含有无效或重复的片段编号，或片段正文不是单行纯文本' };
         }
-        textById.set(id, text.trim());
+        textById.set(fragment.id, trimmed);
     }
-
-    let restored = '';
-    let copiedUntil = 0;
-    const emphasisMarkers = [];
-    for (const part of parts)
-    {
-        restored += original.slice(copiedUntil, part.start);
-        if (part.emphasisMarkers)
-        {
-            const originalParagraph = original.slice(part.start, part.end);
-            const text = textById.get(part.id);
-            const paragraph = text === part.text ? undefined : restoreParagraph(part, text, originalParagraph);
-            if (paragraph === undefined)
-            {
-                const paragraphOffset = restored.length - part.start;
-                for (const { opening, start, end } of part.emphasisMarkers)
-                {
-                    emphasisMarkers.push({ opening, start: paragraphOffset + start, end: paragraphOffset + end });
-                }
-                restored += originalParagraph;
-            }
-            else
-            {
-                for (const { opening, start, end } of paragraph.emphasisMarkers)
-                {
-                    emphasisMarkers.push({ opening, start: restored.length + start, end: restored.length + end });
-                }
-                restored += paragraph.text;
-            }
-        }
-        else if (part.id === undefined)
-        {
-            emphasisMarkers.push({ opening: part.opening, start: restored.length, end: restored.length + part.end - part.start });
-            restored += original.slice(part.start, part.end);
-        }
-        else
-        {
-            const text = textById.get(part.id);
-            // Treat model output as text even when it contains Markdown punctuation.
-            restored += text === part.text ? part.text : escapeMarkdownText(text);
-        }
-        copiedUntil = part.end;
-    }
-
-    const formatted = await formatReply(restored + original.slice(copiedUntil), emphasisMarkers);
-    if (formatted.structure !== structure)
-    {
-        return { failureReason: '润色稿改变了原稿的 Markdown 结构' };
-    }
-    return { text: formatted.text };
+    const pieces = Array.from(sourcePieces(original, parts)).flatMap((piece) => fillPiece(piece, textById));
+    const formatted = formatEmphasis(pieces);
+    const events = await parseMarkup(formatted);
+    const text = spaceInlineCode(formatted, events);
+    const finalEvents = text === formatted ? events : await parseMarkup(text);
+    return markupStructure(finalEvents) === structure
+        ? { text }
+        : { failureReason: '润色稿改变了原稿的 Markdown 结构' };
 }
 
 module.exports = { prepareReply, restoreReply };

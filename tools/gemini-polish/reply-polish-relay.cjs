@@ -11,76 +11,69 @@ const { prepareReply, restoreReply } = require('./reply-markup.cjs');
 
 const [appServerExecutable, relayPortArgument, desktopExecutable] = process.argv.slice(2);
 const config = JSON.parse(readFileSync(0, 'utf8'));
+const configPath = join(__dirname, 'config.json');
 const loopback = '127.0.0.1';
 const relayPort = Number(relayPortArgument);
-const configPath = join(__dirname, 'config.json');
-if (typeof config.historyDirectory !== 'string' || !config.historyDirectory.trim())
+const shutdown = new AbortController();
+const hasText = (value) => typeof value === 'string' && value.trim() !== '';
+const sha256 = (value) => createHash('sha256').update(value).digest('hex');
+const isPort = (value) => Number.isInteger(value) && value >= 1024 && value <= 65535;
+const turnKey = (threadId, turnId) => JSON.stringify([threadId, turnId]);
+const sidebandMessages = new Set(['rawResponseItem/completed', 'rawResponse/completed']);
+const codexAnnotationEnvelope = /^# Response annotations:[ \t]*\r?\nEach item contains text selected from an earlier Codex response and may include a user comment\.[^\r\n]*\r?\n<response-annotations>\r?\n([\s\S]*?)\r?\n<\/response-annotations>\r?\n(?:[ \t]*\r?\n)*## My request:[ \t]*(?=\r?$)/m;
+
+if (!hasText(config.historyDirectory))
 {
     throw new Error('config.json: historyDirectory must be a nonempty path.');
 }
 const historyRoot = resolvePath(__dirname, config.historyDirectory);
-const shutdown = new AbortController();
-const sidebandMessages = new Set(['rawResponseItem/completed', 'rawResponse/completed']);
-const codexAnnotationEnvelope = /^# Response annotations:[ \t]*\r?\nEach item contains text selected from an earlier Codex response and may include a user comment\.[^\r\n]*\r?\n<response-annotations>\r?\n([\s\S]*?)\r?\n<\/response-annotations>\r?\n(?:[ \t]*\r?\n)*## My request:[ \t]*(?=\r?$)/m;
 
-async function readPolishHistory(threadDirectory, currentTurnFile)
+async function readPolishHistory(directory, currentTurnFile)
 {
-    let files;
-    try
-    {
-        files = await readdir(threadDirectory);
-    }
-    catch (error)
+    const files = await readdir(directory).catch((error) =>
     {
         if (error.code === 'ENOENT')
         {
             return [];
         }
         throw error;
-    }
+    });
 
     const records = [];
     for (const file of files.sort())
     {
-        if (file !== currentTurnFile && /^[a-f0-9]{64}\.json$/.test(file))
+        if (file === currentTurnFile || !/^[a-f0-9]{64}\.json$/.test(file))
         {
-            const record = JSON.parse(await readFile(join(threadDirectory, file), 'utf8'));
-            if (!Number.isFinite(record?.savedAt) || !Array.isArray(record.messages) ||
-                record.messages.some((message) => typeof message?.content !== 'string' ||
-                    (message.role !== 'user' && message.role !== 'assistant')))
-            {
-                throw new Error(`Invalid reply history record: ${file}`);
-            }
-            records.push(record);
+            continue;
         }
+        const record = JSON.parse(await readFile(join(directory, file), 'utf8'));
+        if (!Number.isFinite(record?.savedAt)
+            || !Array.isArray(record.messages)
+            || record.messages.some((message) => typeof message?.content !== 'string'
+                || (message.role !== 'user' && message.role !== 'assistant')))
+        {
+            throw new Error(`Invalid reply history record: ${file}`);
+        }
+        records.push(record);
     }
-    records.sort((first, second) => first.savedAt - second.savedAt);
-    return records.flatMap((record) => record.messages);
+    return records.sort((first, second) => first.savedAt - second.savedAt).flatMap((record) => record.messages);
 }
 
-async function savePolishHistory(threadDirectory, turnFile, record)
+async function savePolishHistory(directory, turnFile, record)
 {
-    await mkdir(threadDirectory, { recursive: true });
-    const temporaryPath = join(threadDirectory, `${turnFile}.${randomBytes(8).toString('hex')}.tmp`);
+    await mkdir(directory, { recursive: true });
+    const temporaryPath = join(directory, `${turnFile}.${randomBytes(8).toString('hex')}.tmp`);
     try
     {
         await writeFile(temporaryPath, JSON.stringify(record), { encoding: 'utf8', flag: 'wx' });
-        await rename(temporaryPath, join(threadDirectory, turnFile));
+        await rename(temporaryPath, join(directory, turnFile));
     }
     catch (error)
     {
         await rm(temporaryPath, { force: true }).catch((cleanupError) =>
-        {
-            console.error(`[Reply polish] temporary history cleanup failed | reason=${cleanupError.code}`);
-        });
+            console.error(`[Reply polish] temporary history cleanup failed | reason=${cleanupError.code}`));
         throw error;
     }
-}
-
-function failedPolish(original, failureReason)
-{
-    console.error(`[Reply polish] failed | timestamp=${new Date().toISOString()} | reason=${failureReason}`);
-    return { text: `${original}\n\n润色失败。${failureReason}。以上为原稿。`, succeeded: false };
 }
 
 function preparePolishContextMessage(message)
@@ -90,183 +83,164 @@ function preparePolishContextMessage(message)
         return message;
     }
 
-    const content = message.content.replace(codexAnnotationEnvelope, (_, annotationsJson) =>
-    {
-        const parts = [];
-        for (const { text, annotation } of JSON.parse(annotationsJson))
-        {
-            parts.push('选中的回复：\n' + text);
-            if (annotation)
-            {
-                parts.push('评论：\n' + annotation);
-            }
-        }
-        return parts.join('\n\n') + '\n';
-    });
+    const content = message.content.replace(codexAnnotationEnvelope, (_, json) =>
+        [...JSON.parse(json)].map(({ text, annotation }) =>
+            '选中的回复：\n' + text + (annotation ? '\n\n评论：\n' + annotation : '')
+        ).join('\n\n') + '\n');
     return { role: message.role, content };
-}
-
-async function polishAnswer(original, context)
-{
-    const invalidEndpoint = '润色配置的 endpoint 必须是完整的 HTTP 或 HTTPS 地址';
-    let settings;
-    let endpoint;
-    try
-    {
-        const configJson = await readFile(configPath, 'utf8');
-        settings = JSON.parse(configJson.replace(/^\uFEFF/, ''))?.gemini;
-        endpoint = new URL(typeof settings?.endpoint === 'string' ? settings.endpoint : '');
-        if (endpoint.protocol !== 'http:' && endpoint.protocol !== 'https:')
-        {
-            throw new Error(invalidEndpoint);
-        }
-        if (typeof settings.model !== 'string' || !settings.model.trim() ||
-            typeof settings.apiKey !== 'string' || !settings.apiKey.trim())
-        {
-            throw new Error('润色配置的 model 和 apiKey 必须是非空字符串');
-        }
-        if (!Number.isInteger(settings.timeoutSeconds) || settings.timeoutSeconds < 1 ||
-            settings.timeoutSeconds * 1000 > 0x7fff_ffff)
-        {
-            throw new Error('润色配置的 timeoutSeconds 必须是在转发程序计时范围内的正整数');
-        }
-        if (!Array.isArray(settings.instructionParagraphs) || settings.instructionParagraphs.length === 0 ||
-            settings.instructionParagraphs.some((paragraph) => typeof paragraph !== 'string'))
-        {
-            throw new Error('润色配置的 instructionParagraphs 必须包含润色指令');
-        }
-    }
-    catch (error)
-    {
-        let detail = error instanceof SyntaxError ? 'JSON 格式无效' : (error.code ?? error.message);
-        if (error.code === 'ERR_INVALID_URL')
-        {
-            detail = invalidEndpoint;
-        }
-        return failedPolish(original, `读取润色配置失败（config.json：${detail}）`);
-    }
-
-    const { model, apiKey, timeoutSeconds, instructionParagraphs } = settings;
-    const prepared = await prepareReply(original);
-    const { draft } = prepared;
-    if (draft.length === 0)
-    {
-        return { text: original, succeeded: true };
-    }
-
-    let requestContext;
-    try
-    {
-        requestContext = context.map(preparePolishContextMessage);
-    }
-    catch
-    {
-        return failedPolish(original, '无法读取 Codex 的批注上下文');
-    }
-
-    const request = new AbortController();
-    const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeoutSeconds * 1000), request.signal]);
-    try
-    {
-        const response = await fetch(endpoint, {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json; charset=utf-8' },
-            body: JSON.stringify({
-                model,
-                stream: false,
-                messages: [
-                    { role: 'system', content: instructionParagraphs.join(EOL + EOL) },
-                    { role: 'user', content: JSON.stringify({ context: requestContext, draft }) }
-                ]
-            }),
-            redirect: 'manual',
-            signal
-        });
-        if (!response.ok)
-        {
-            request.abort();
-            return failedPolish(original, `润色网关返回 HTTP ${response.status}`);
-        }
-
-        const choice = (await response.json())?.choices?.[0];
-        const polished = choice?.message?.content;
-        if (typeof polished !== 'string' || !polished.trim() || choice.finish_reason === 'length')
-        {
-            return failedPolish(original, '润色网关未返回完整的正文');
-        }
-
-        const fencedArray = /^```json[ \t]*\r?\n(\s*\[[\s\S]*\]\s*)\r?\n```$/i.exec(polished.trim());
-        const result = await restoreReply(original, prepared, JSON.parse(fencedArray?.[1] ?? polished));
-        if (result.failureReason)
-        {
-            return failedPolish(original, result.failureReason);
-        }
-
-        console.error(`[${new Date().toISOString()}]\n--- 润色前 ---\n${original}\n--- 润色后 ---\n${result.text}`);
-        return { text: result.text, succeeded: true };
-    }
-    catch (error)
-    {
-        if (signal.reason?.name === 'TimeoutError')
-        {
-            return failedPolish(original, `润色网关请求超时（${timeoutSeconds} 秒）`);
-        }
-        if (signal.aborted)
-        {
-            return failedPolish(original, '润色网关请求已取消');
-        }
-        if (error instanceof SyntaxError)
-        {
-            return failedPolish(original, '润色网关返回的 JSON 格式无效');
-        }
-        const networkCode = error.cause?.code;
-        return failedPolish(original, networkCode ? `润色网关请求失败（${networkCode}）` : '润色网关请求失败');
-    }
-}
-
-function send(socket, message)
-{
-    if (socket.readyState === WebSocket.OPEN)
-    {
-        socket.send(JSON.stringify(message));
-    }
 }
 
 async function polishTurnAnswer({ threadId, turn }, original, userMessages)
 {
-    const threadDirectory = join(historyRoot, createHash('sha256').update(threadId).digest('hex'));
-    const turnFile = createHash('sha256').update(turn.id).digest('hex') + '.json';
+    const directory = join(historyRoot, sha256(threadId));
+    const turnFile = sha256(turn.id) + '.json';
+    const historyFailure = (action, error) =>
+    {
+        const detail = error.code ?? error.name;
+        const label = action === 'read' ? '读取' : '保存';
+        console.error(`[Reply polish] history ${action} failed | threadId=${threadId} | reason=${detail}`);
+        return `润色记录${label}失败（${detail}）。`;
+    };
     let previousMessages;
     try
     {
-        previousMessages = await readPolishHistory(threadDirectory, turnFile);
+        previousMessages = await readPolishHistory(directory, turnFile);
     }
     catch (error)
     {
-        const detail = error.code ?? error.name;
-        console.error(`[Reply polish] history read failed | threadId=${threadId} | reason=${detail}`);
-        return `${original}\n\n润色记录读取失败（${detail}）。以上为原稿。`;
+        return `${original}\n\n${historyFailure('read', error)}以上为原稿。`;
     }
 
-    const result = await polishAnswer(original, [...previousMessages, ...userMessages]);
-    if (!result.succeeded)
+    const fail = (reason) =>
     {
-        return result.text;
-    }
+        console.error(`[Reply polish] failed | timestamp=${new Date().toISOString()} | reason=${reason}`);
+        return `${original}\n\n润色失败。${reason}。以上为原稿。`;
+    };
+    const invalidEndpoint = '润色配置的 endpoint 必须是完整的 HTTP 或 HTTPS 地址';
+    const configFailure = (detail) => fail(`读取润色配置失败（config.json：${detail}）`);
+    let settings;
+    let endpoint;
     try
     {
-        await savePolishHistory(threadDirectory, turnFile, {
+        settings = JSON.parse((await readFile(configPath, 'utf8')).replace(/^\uFEFF/, ''))?.gemini;
+        endpoint = new URL(typeof settings?.endpoint === 'string' ? settings.endpoint : '');
+    }
+    catch (error)
+    {
+        if (error.code === 'ERR_INVALID_URL')
+        {
+            return configFailure(invalidEndpoint);
+        }
+        return configFailure(error instanceof SyntaxError ? 'JSON 格式无效' : (error.code ?? error.message));
+    }
+    if (!/^https?:$/.test(endpoint.protocol))
+    {
+        return configFailure(invalidEndpoint);
+    }
+
+    const { model, apiKey, timeoutSeconds, instructionParagraphs } = settings;
+    if (!hasText(model) || !hasText(apiKey))
+    {
+        return configFailure('润色配置的 model 和 apiKey 必须是非空字符串');
+    }
+    if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds * 1000 > 0x7fff_ffff)
+    {
+        return configFailure('润色配置的 timeoutSeconds 必须是在转发程序计时范围内的正整数');
+    }
+    if (!Array.isArray(instructionParagraphs)
+        || instructionParagraphs.length === 0
+        || instructionParagraphs.some((paragraph) => typeof paragraph !== 'string'))
+    {
+        return configFailure('润色配置的 instructionParagraphs 必须包含润色指令');
+    }
+
+    const prepared = await prepareReply(original);
+    let text = original;
+    if (prepared.draft.length > 0)
+    {
+        let context;
+        try
+        {
+            context = [...previousMessages, ...userMessages].map(preparePolishContextMessage);
+        }
+        catch
+        {
+            return fail('无法读取 Codex 的批注上下文');
+        }
+
+        const request = new AbortController();
+        const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeoutSeconds * 1000), request.signal]);
+        try
+        {
+            const response = await fetch(endpoint, {
+                method: 'POST',
+                redirect: 'manual',
+                signal,
+                headers: {
+                    Authorization: `Bearer ${apiKey}`,
+                    'Content-Type': 'application/json; charset=utf-8',
+                    'session-id': `polish-${threadId}`
+                },
+                body: JSON.stringify({
+                    model,
+                    stream: false,
+                    messages: [
+                        { role: 'system', content: instructionParagraphs.join(EOL + EOL) },
+                        { role: 'user', content: JSON.stringify({ context, draft: prepared.draft }) }
+                    ]
+                })
+            });
+            if (!response.ok)
+            {
+                request.abort();
+                return fail(`润色网关返回 HTTP ${response.status}`);
+            }
+
+            const choice = (await response.json())?.choices?.[0];
+            const polished = choice?.message?.content;
+            if (!hasText(polished) || choice.finish_reason === 'length')
+            {
+                return fail('润色网关未返回完整的正文');
+            }
+            const fenced = /^```json[ \t]*\r?\n(\s*\[[\s\S]*\]\s*)\r?\n```$/i.exec(polished.trim());
+            const result = await restoreReply(original, prepared, JSON.parse(fenced?.[1] ?? polished));
+            if (result.failureReason)
+            {
+                return fail(result.failureReason);
+            }
+            text = result.text;
+            console.error(`[${new Date().toISOString()}]\n--- 润色前 ---\n${original}\n--- 润色后 ---\n${text}`);
+        }
+        catch (error)
+        {
+            if (signal.aborted)
+            {
+                const reason = signal.reason.name === 'TimeoutError'
+                    ? `润色网关请求超时（${timeoutSeconds} 秒）`
+                    : '润色网关请求已取消';
+                return fail(reason);
+            }
+            if (error instanceof SyntaxError)
+            {
+                return fail('润色网关返回的 JSON 格式无效');
+            }
+            const networkCode = error.cause?.code;
+            return fail(networkCode ? `润色网关请求失败（${networkCode}）` : '润色网关请求失败');
+        }
+    }
+
+    try
+    {
+        await savePolishHistory(directory, turnFile, {
             savedAt: Date.now(),
             messages: [...userMessages, { role: 'assistant', content: original }]
         });
     }
     catch (error)
     {
-        const detail = error.code ?? error.name;
-        console.error(`[Reply polish] history save failed | threadId=${threadId} | reason=${detail}`);
-        return `${result.text}\n\n润色记录保存失败（${detail}）。`;
+        return `${text}\n\n${historyFailure('save', error)}`;
     }
-    return result.text;
+    return text;
 }
 
 function connectDesktop(frontend, backendUrl, backendToken)
@@ -275,65 +249,38 @@ function connectDesktop(frontend, backendUrl, backendToken)
         headers: { Authorization: 'Bearer ' + backendToken },
         handshakeTimeout: 10_000
     });
-    const awaitingBackend = [];
-    const pendingDesktopTurnStarts = new Map();
-    const desktopTurns = new Map();
+    const waiting = [];
+    const turns = new Map();
     let outbound = Promise.resolve();
 
-    function registerDesktopTurn(turnKey)
+    function send(message)
     {
-        if (!desktopTurns.has(turnKey))
+        if (frontend.readyState === WebSocket.OPEN)
         {
-            desktopTurns.set(turnKey, {
-                userMessages: new Map(),
-                finalAnswers: new Map()
-            });
+            frontend.send(JSON.stringify(message));
         }
     }
 
     frontend.on('message', (data) =>
     {
         const text = data.toString();
-        let request;
-        try
-        {
-            request = JSON.parse(text);
-        }
-        catch (error)
-        {
-            console.error(`[Reply relay] invalid desktop request | reason=${error.name}`);
-        }
-
-        const threadId = request?.params?.threadId;
-        const input = request?.params?.input;
-        const hasUserInput = typeof threadId === 'string' && Array.isArray(input) && input.length > 0;
-        if (hasUserInput && request.method === 'turn/start')
-        {
-            pendingDesktopTurnStarts.set(request.id, threadId);
-        }
-        else if (hasUserInput && request.method === 'turn/steer' &&
-            typeof request.params.expectedTurnId === 'string')
-        {
-            registerDesktopTurn(JSON.stringify([threadId, request.params.expectedTurnId]));
-        }
-
         if (backend.readyState === WebSocket.OPEN)
         {
             backend.send(text);
         }
         else if (backend.readyState === WebSocket.CONNECTING)
         {
-            awaitingBackend.push(text);
+            waiting.push(text);
         }
     });
 
     backend.once('open', () =>
     {
-        for (const message of awaitingBackend)
+        for (const text of waiting)
         {
-            backend.send(message);
+            backend.send(text);
         }
-        awaitingBackend.length = 0;
+        waiting.length = 0;
     });
 
     backend.on('message', (data) =>
@@ -347,76 +294,58 @@ function connectDesktop(frontend, backendUrl, backendToken)
                 return;
             }
 
-            if (method == null && pendingDesktopTurnStarts.has(message.id))
+            if (method === 'item/completed')
             {
-                const threadId = pendingDesktopTurnStarts.get(message.id);
-                pendingDesktopTurnStarts.delete(message.id);
-                if (message.result?.turn)
+                const { threadId, turnId, item } = params ?? {};
+                const key = turnKey(threadId, turnId);
+                let state = turns.get(key);
+                if (item?.type === 'userMessage')
                 {
-                    registerDesktopTurn(JSON.stringify([threadId, message.result.turn.id]));
+                    if (!state)
+                    {
+                        state = { userMessages: new Map(), finalAnswers: new Map() };
+                        turns.set(key, state);
+                    }
+                    const content = item.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
+                    if (content.trim() !== '')
+                    {
+                        state.userMessages.set(item.id, { role: 'user', content });
+                    }
                 }
-            }
-
-            const isTurnBoundary = method === 'turn/started' || method === 'turn/completed';
-            const turnKey = JSON.stringify([params?.threadId, isTurnBoundary ? params.turn.id : params?.turnId]);
-            if (method === 'turn/started')
-            {
-                const request = [...pendingDesktopTurnStarts].find(([, threadId]) => threadId === params.threadId);
-                if (request)
+                else if (state && item?.type === 'agentMessage' && item.phase === 'final_answer')
                 {
-                    pendingDesktopTurnStarts.delete(request[0]);
-                    registerDesktopTurn(turnKey);
+                    state.finalAnswers.set(item.id, message);
+                    return;
                 }
-            }
-
-            const turnState = desktopTurns.get(turnKey);
-            if (!turnState)
-            {
-                send(frontend, message);
-                return;
-            }
-            const item = params?.item;
-            if (method === 'item/completed' && item?.type === 'userMessage')
-            {
-                const content = item.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
-                if (content.trim() !== '')
-                {
-                    turnState.userMessages.set(item.id, { role: 'user', content });
-                }
-            }
-            else if (method === 'item/completed' && item?.type === 'agentMessage' && item.phase === 'final_answer')
-            {
-                turnState.finalAnswers.set(item.id, message);
-                return;
             }
             else if (method === 'turn/completed')
             {
-                desktopTurns.delete(turnKey);
-                const { finalAnswers } = turnState;
-                if (finalAnswers.size > 0)
+                const key = turnKey(params.threadId, params.turn.id);
+                const state = turns.get(key);
+                turns.delete(key);
+                if (state?.finalAnswers.size > 0)
                 {
-                    const completedAnswers = [...finalAnswers.values()];
-                    const finalItem = completedAnswers.at(-1).params.item;
+                    const answers = [...state.finalAnswers.values()];
+                    const finalItem = answers.at(-1).params.item;
                     if (finalItem.text.trim() !== '')
                     {
-                        finalItem.text = await polishTurnAnswer(params, finalItem.text, [...turnState.userMessages.values()]);
+                        finalItem.text = await polishTurnAnswer(params, finalItem.text, [...state.userMessages.values()]);
                     }
-                    for (const answer of completedAnswers)
+                    for (const answer of answers)
                     {
-                        send(frontend, answer);
+                        send(answer);
                     }
-                    for (const turnItem of params.turn.items)
+                    for (const item of params.turn.items)
                     {
-                        const answer = finalAnswers.get(turnItem.id);
+                        const answer = state.finalAnswers.get(item.id);
                         if (answer)
                         {
-                            turnItem.text = answer.params.item.text;
+                            item.text = answer.params.item.text;
                         }
                     }
                 }
             }
-
-            send(frontend, message);
+            send(message);
         }).catch((error) =>
         {
             console.error('[Reply relay] ' + error.message);
@@ -424,17 +353,7 @@ function connectDesktop(frontend, backendUrl, backendToken)
         });
     });
 
-    frontend.once('close', () =>
-    {
-        if (backend.readyState === WebSocket.CONNECTING)
-        {
-            backend.terminate();
-        }
-        else
-        {
-            backend.close();
-        }
-    });
+    frontend.once('close', () => backend.close());
     frontend.on('error', () => backend.terminate());
     backend.once('close', () =>
     {
@@ -443,34 +362,56 @@ function connectDesktop(frontend, backendUrl, backendToken)
     backend.on('error', () => frontend.close(1011, 'App server connection failed'));
 }
 
+function launch(executable, args, env, stderr)
+{
+    return spawn(executable, args, {
+        env,
+        stdio: ['ignore', 'ignore', stderr],
+        windowsHide: true
+    });
+}
+
+async function waitForBackend(port)
+{
+    const url = `http://${loopback}:${port}/readyz`;
+    for (let attempt = 0; attempt < 50 && !shutdown.signal.aborted; attempt++)
+    {
+        const response = await fetch(url, { signal: AbortSignal.timeout(500) }).catch(() => null);
+        if (response?.ok)
+        {
+            return response.body?.cancel();
+        }
+        await delay(200);
+    }
+    throw new Error('Timed out waiting for the app server.');
+}
+
 async function start()
 {
-    if (!Number.isInteger(relayPort) || relayPort < 1024 || relayPort > 65535)
+    if (!isPort(relayPort))
     {
         throw new Error('Start the relay with start-with-polish.ps1.');
     }
-
     const { backendPort } = config;
-    if (!Number.isInteger(backendPort) || backendPort < 1024 || backendPort > 65535 || backendPort === relayPort)
+    if (!isPort(backendPort) || backendPort === relayPort)
     {
         throw new Error('config.json: backendPort must be a port from 1024 to 65535 distinct from relayPort.');
     }
 
     const backendToken = randomBytes(32).toString('hex');
-    const tokenHash = createHash('sha256').update(backendToken).digest('hex');
-    const backendUrl = 'ws://' + loopback + ':' + backendPort;
+    const backendUrl = `ws://${loopback}:${backendPort}`;
     const appEnvironment = { ...process.env };
     delete appEnvironment.CODEX_GEMINI_POLISH_API_KEY;
-    const backend = spawn(appServerExecutable, ['app-server', '--listen', backendUrl,
-        '--ws-auth', 'capability-token', '--ws-token-sha256', tokenHash], {
-        env: appEnvironment,
-        stdio: ['ignore', 'ignore', 'inherit'],
-        windowsHide: true
-    });
-
+    const backend = launch(appServerExecutable, ['app-server', '--listen', backendUrl,
+        '--ws-auth', 'capability-token', '--ws-token-sha256', sha256(backendToken)], appEnvironment, 'inherit');
     let relay;
-    function stop(exitCode)
+
+    function stop(exitCode, message)
     {
+        if (message)
+        {
+            console.error(message);
+        }
         if (shutdown.signal.aborted)
         {
             return;
@@ -488,42 +429,22 @@ async function start()
         }
     }
 
-    process.once('SIGINT', () => stop(0));
-    process.once('SIGTERM', () => stop(0));
-    backend.once('error', (error) =>
+    for (const signal of ['SIGINT', 'SIGTERM'])
     {
-        console.error('[App server] ' + error.message);
-        stop(1);
-    });
+        process.once(signal, () => stop(0));
+    }
+    backend.once('error', (error) => stop(1, '[App server] ' + error.message));
     backend.once('exit', (code) =>
     {
         if (!shutdown.signal.aborted)
         {
-            console.error('[App server] exited with code ' + code);
-            stop(1);
+            stop(1, '[App server] exited with code ' + code);
         }
     });
 
     try
     {
-        const readyUrl = 'http://' + loopback + ':' + backendPort + '/readyz';
-        let backendReady = false;
-        for (let attempt = 0; attempt < 50 && !shutdown.signal.aborted; attempt++)
-        {
-            const response = await fetch(readyUrl, { signal: AbortSignal.timeout(500) }).catch(() => null);
-            if (response?.ok)
-            {
-                await response.body?.cancel();
-                backendReady = true;
-                break;
-            }
-            await delay(200);
-        }
-        if (!backendReady)
-        {
-            throw new Error('Timed out waiting for the app server.');
-        }
-
+        await waitForBackend(backendPort);
         relay = new WebSocketServer({
             host: loopback,
             port: relayPort,
@@ -531,34 +452,19 @@ async function start()
         });
         relay.on('connection', (frontend) => connectDesktop(frontend, backendUrl, backendToken));
         await once(relay, 'listening');
-        relay.on('error', (error) =>
-        {
-            console.error('[Reply relay] ' + error.message);
-            stop(1);
-        });
+        relay.on('error', (error) => stop(1, '[Reply relay] ' + error.message));
 
-        const relayUrl = 'ws://' + loopback + ':' + relayPort;
+        const relayUrl = `ws://${loopback}:${relayPort}`;
         console.log('Reply relay listening at ' + relayUrl);
-
         const desktopEnvironment = { ...appEnvironment, CODEX_APP_SERVER_WS_URL: relayUrl };
         delete desktopEnvironment.CODEX_APP_SERVER_FORCE_CLI;
-        const desktop = spawn(desktopExecutable, [], {
-            env: desktopEnvironment,
-            stdio: ['ignore', 'ignore', 'pipe'],
-            windowsHide: true
-        });
-        desktop.stderr.resume();
-        desktop.once('error', (error) =>
-        {
-            console.error('[ChatGPT Desktop] ' + error.message);
-            stop(1);
-        });
+        const desktop = launch(desktopExecutable, [], desktopEnvironment, 'ignore');
+        desktop.once('error', (error) => stop(1, '[ChatGPT Desktop] ' + error.message));
         desktop.once('exit', (code) => stop(code ?? 1));
     }
     catch (error)
     {
-        console.error('[Reply relay] ' + error.message);
-        stop(1);
+        stop(1, '[Reply relay] ' + error.message);
     }
 }
 
