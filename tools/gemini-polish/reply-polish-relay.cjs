@@ -138,10 +138,14 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages)
         return configFailure(invalidEndpoint);
     }
 
-    const { model, apiKey, timeoutSeconds, instructionParagraphs } = settings;
+    const { model, apiKey, reasoningEffort, timeoutSeconds, instructionParagraphs } = settings;
     if (!hasText(model) || !hasText(apiKey))
     {
         return configFailure('润色配置的 model 和 apiKey 必须是非空字符串');
+    }
+    if (reasoningEffort !== undefined && !hasText(reasoningEffort))
+    {
+        return configFailure('润色配置的 reasoningEffort 必须是非空字符串');
     }
     if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds * 1000 > 0x7fff_ffff)
     {
@@ -183,6 +187,7 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages)
                 },
                 body: JSON.stringify({
                     model,
+                    reasoning_effort: reasoningEffort,
                     stream: false,
                     messages: [
                         { role: 'system', content: instructionParagraphs.join(EOL + EOL) },

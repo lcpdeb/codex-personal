@@ -1,16 +1,16 @@
 const { isDeepStrictEqual } = require('node:util');
+const { formatReplyForDisplay } = require('./reply-display-format.cjs');
 
 const linkLineNumber = /\((?:line[ \t]+\d+|第[ \t]*\d+[ \t]*行)\)(?=[ \t]*$)/i;
-const chinesePunctuation = '，。！？；：、';
 const horizontalWhitespace = /^[ \t]*$/;
-const openingEdge = new RegExp('^[ \\t' + chinesePunctuation + ']+');
-const closingEdge = new RegExp('[ \\t' + chinesePunctuation + ']+$');
+const leadingWhitespace = /^[ \t]+/;
+const trailingWhitespace = /[ \t]+$/;
 const textContainers = new Set([
     'paragraph', 'atxHeadingText', 'setextHeadingText', 'tableContent',
     'labelText', 'strongText', 'emphasisText', 'strikethroughText'
 ]);
 const inlineProtection = new Map([['codeText', { syntax: 'CODE' }], ['link', { syntax: 'LINK' }]]);
-const emphasisWidths = new Map([['strongText', 2], ['emphasisText', 1]]);
+const emphasisSequences = new Set(['strongSequence', 'emphasisSequence', 'strikethroughSequence']);
 const literalTextToken = /^(?:data$|escapeMarker$|character(?:Escape|Reference))/;
 const placeholderSeparator = /(⟦[^⟦⟧]*⟧)/u;
 const placeholderBracket = /[⟦⟧]/u;
@@ -122,10 +122,10 @@ function collectSpans(original, events) {
             paragraph = undefined;
             continue;
         }
-        const width = emphasisWidths.get(type);
+        const isEmphasisSequence = emphasisSequences.has(type);
         const protection = paragraph && (token.polishProtection ?? inlineProtection.get(type));
         const prose = type === 'data' && textContainers.has(parents.at(-1)?.type);
-        if (!(width || protection || prose) || parents.some(isImage)) {
+        if (!(isEmphasisSequence || protection || prose) || parents.some(isImage)) {
             continue;
         }
         const link = parents.findLast((parent) => parent.type === 'link');
@@ -134,9 +134,9 @@ function collectSpans(original, events) {
             continue;
         }
         const target = paragraph ?? spans;
-        if (width) {
-            target.push({ kind: 'literal', start: start - width, end: start, opening: true },
-                { kind: 'literal', start: end, end: end + width, opening: false });
+        if (isEmphasisSequence) {
+            const emphasisBoundary = start === offsetOf(parents.at(-1).start) ? 'opening' : 'closing';
+            target.push({ kind: 'literal', start, end, emphasisBoundary });
         }
         else if (protection) {
             target.push({ kind: 'literal', start, end, ...protection });
@@ -166,7 +166,7 @@ function prepareParagraph(original, { spans, start, end }) {
     const template = [{ kind: 'text', raw: '' }];
     const placeholderCounts = new Map();
     for (const piece of sourcePieces(original, spans.sort(byStart), start, end)) {
-        const { raw, kind, syntax = 'MARKUP', opening, preserveBlankSlots } = piece;
+        const { raw, kind, syntax = 'MARKUP', preserveBlankSlots, emphasisBoundary } = piece;
         const slot = template.at(-1);
         if (kind === 'text') {
             slot.kind = 'text';
@@ -179,12 +179,19 @@ function prepareParagraph(original, { spans, start, end }) {
             if (preserveBlankSlots && horizontalWhitespace.test(slot.raw)) {
                 slot.kind = 'fixedSpace';
             }
+            if (emphasisBoundary === 'opening') {
+                slot.preserveTrailingSpace = true;
+            }
+            if (syntax === 'CODE' && template.at(-2)?.syntax === 'CODE' && horizontalWhitespace.test(slot.raw)) {
+                slot.codeSeparator = slot.raw;
+            }
             const number = (placeholderCounts.get(syntax) ?? 0) + 1;
             placeholderCounts.set(syntax, number);
             const placeholder = '⟦' + syntax + '_' + number + '⟧';
-            template.push({ kind: 'protected', raw, opening, placeholder }, {
+            template.push({ kind: 'protected', raw, placeholder, syntax }, {
                 kind: preserveBlankSlots ? 'fixedSpace' : 'text',
-                raw: ''
+                raw: '',
+                preserveLeadingSpace: emphasisBoundary === 'closing'
             });
         }
     }
@@ -226,66 +233,25 @@ function fillPiece(part, textById) {
                 }
                 filled.push(piece);
                 break;
-            case 'text':
+            case 'text': {
                 if (paragraph && (placeholderBracket.test(chunk) ||
                     !isDeepStrictEqual(piece.raw.match(numberPattern), chunk.match(numberPattern)))) {
                     return template;
                 }
-                filled.push({ kind: 'text', raw: escapeMarkdownText(chunk) });
+                let restoredChunk = chunk || piece.codeSeparator || '';
+                if (piece.preserveLeadingSpace && !leadingWhitespace.test(restoredChunk)) {
+                    const originalSpace = piece.raw.match(leadingWhitespace)?.[0] ?? '';
+                    restoredChunk = originalSpace + restoredChunk;
+                }
+                if (piece.preserveTrailingSpace && !trailingWhitespace.test(restoredChunk)) {
+                    restoredChunk += piece.raw.match(trailingWhitespace)?.[0] ?? '';
+                }
+                filled.push({ kind: 'text', raw: escapeMarkdownText(restoredChunk) });
                 break;
-        }
-    }
-    return filled;
-}
-
-function formatEmphasis(pieces) {
-    // Keep alternating text and formatting runs so each run can update its adjacent text.
-    const runs = [{ raw: '' }];
-    for (const { raw, opening } of pieces) {
-        const previousText = runs.at(-1);
-        const previousRun = runs.at(-2);
-        if (opening === undefined) {
-            previousText.raw += raw;
-        }
-        else if (previousRun?.opening === opening && horizontalWhitespace.test(previousText.raw)) {
-            previousRun.raw += raw;
-            previousText.raw = '';
-        }
-        else {
-            runs.push({ raw, opening }, { raw: '' });
-        }
-    }
-    for (let index = 1; index < runs.length; index += 2) {
-        const run = runs[index];
-        const inside = runs[index + (run.opening ? 1 : -1)];
-        inside.raw = inside.raw.replace(run.opening ? openingEdge : closingEdge, (match) => {
-            const punctuation = match.replace(/[ \t]/g, '');
-            run.raw = run.opening ? punctuation + run.raw : run.raw + punctuation;
-            return '';
-        });
-    }
-    return runs.map(({ raw }) => raw).join('');
-}
-
-function spaceInlineCode(text, events) {
-    const bomLength = Number(text.startsWith('\uFEFF'));
-    const scopeDepth = { paragraph: 0, image: 0, link: 0 };
-    // Work from right to left so insertions preserve the remaining parser offsets.
-    for (let index = events.length - 1; index >= 0; index--) {
-        const [direction, { type, start }] = events[index];
-        if (Object.hasOwn(scopeDepth, type)) {
-            scopeDepth[type] += direction === 'exit' ? 1 : -1;
-        }
-        else if (type === 'codeText' && direction === 'exit' &&
-            !scopeDepth.image && !(scopeDepth.paragraph && scopeDepth.link)) {
-            const codeStart = start.offset + bomLength;
-            const preceding = text[codeStart - 1];
-            if (preceding && chinesePunctuation.includes(preceding)) {
-                text = text.slice(0, codeStart) + ' ' + text.slice(codeStart);
             }
         }
     }
-    return text;
+    return filled;
 }
 
 async function restoreReply(original, { draft, parts, structure }, polished) {
@@ -302,13 +268,12 @@ async function restoreReply(original, { draft, parts, structure }, polished) {
         textById.set(fragment.id, trimmed);
     }
     const pieces = Array.from(sourcePieces(original, parts)).flatMap((piece) => fillPiece(piece, textById));
-    const formatted = formatEmphasis(pieces);
-    const events = await parseMarkup(formatted);
-    const text = spaceInlineCode(formatted, events);
-    const finalEvents = text === formatted ? events : await parseMarkup(text);
-    return markupStructure(finalEvents) === structure
-        ? { text }
-        : { failureReason: '润色稿改变了原稿的 Markdown 结构' };
+    const restored = pieces.map(({ raw }) => raw).join('');
+    const events = await parseMarkup(restored);
+    if (markupStructure(events) !== structure) {
+        return { failureReason: '润色稿改变了原稿的 Markdown 结构' };
+    }
+    return { text: await formatReplyForDisplay(restored, parseMarkup) };
 }
 
 module.exports = { prepareReply, restoreReply };

@@ -1,0 +1,131 @@
+const chinesePunctuation = '，。！？；：、';
+const horizontalWhitespace = /^[ \t]*$/;
+const openingEdge = new RegExp('^[ \\t' + chinesePunctuation + ']+');
+const closingEdge = new RegExp('[ \\t' + chinesePunctuation + ']+$');
+const emphasisWidths = new Map([['strongText', 2], ['emphasisText', 1]]);
+const superscriptDigit = /[⁰¹²³⁴⁵⁶⁷⁸⁹]/u;
+const doubleAsterisk = /(?<![\\*])(?:\*\*(?!\*)|\\\*\\\*(?!\\\*))/gu;
+
+function formatEmphasis(text, events) {
+    // Keep alternating text and formatting runs so each run can update its adjacent text.
+    const runs = [{ raw: '' }];
+    const bomLength = Number(text.startsWith('\uFEFF'));
+    const scopeDepth = { paragraph: 0, image: 0, link: 0 };
+    let cursor = 0;
+    for (const [direction, { type, start, end }] of events) {
+        if (Object.hasOwn(scopeDepth, type)) {
+            if (type !== 'link' || scopeDepth.paragraph || text.charAt(end.offset + bomLength - 1) !== ')') {
+                scopeDepth[type] += direction === 'enter' ? 1 : -1;
+            }
+            continue;
+        }
+        const width = emphasisWidths.get(type);
+        if (width === undefined || scopeDepth.image || scopeDepth.link) {
+            continue;
+        }
+        const opening = direction === 'enter';
+        const markerStart = (opening ? start.offset - width : end.offset) + bomLength;
+        const markerEnd = markerStart + width;
+        const marker = text.slice(markerStart, markerEnd);
+        const previousText = runs.at(-1);
+        const previousRun = runs.at(-2);
+        previousText.raw += text.slice(cursor, markerStart);
+        if (previousRun?.opening === opening && horizontalWhitespace.test(previousText.raw)) {
+            previousRun.raw += marker;
+            previousText.raw = '';
+        }
+        else {
+            runs.push({ raw: marker, opening }, { raw: '' });
+        }
+        cursor = markerEnd;
+    }
+    runs.at(-1).raw += text.slice(cursor);
+    for (let index = 1; index < runs.length; index += 2) {
+        const run = runs[index];
+        const inside = runs[index + (run.opening ? 1 : -1)];
+        inside.raw = inside.raw.replace(run.opening ? openingEdge : closingEdge, (match) => {
+            const punctuation = match.replace(/[ \t]/g, '');
+            run.raw = run.opening ? punctuation + run.raw : run.raw + punctuation;
+            return '';
+        });
+    }
+    return runs.map(({ raw }) => raw).join('');
+}
+
+function spaceInlineCode(text, events) {
+    const bomLength = Number(text.startsWith('\uFEFF'));
+    const scopeDepth = { paragraph: 0, image: 0, link: 0 };
+    // Work from right to left so insertions preserve the remaining parser offsets.
+    for (let index = events.length - 1; index >= 0; index--) {
+        const [direction, { type, start }] = events[index];
+        if (Object.hasOwn(scopeDepth, type)) {
+            scopeDepth[type] += direction === 'exit' ? 1 : -1;
+        }
+        else if (type === 'codeText' && direction === 'exit' &&
+            !scopeDepth.image && !(scopeDepth.paragraph && scopeDepth.link)) {
+            const codeStart = start.offset + bomLength;
+            const preceding = text[codeStart - 1];
+            if (preceding && chinesePunctuation.includes(preceding)) {
+                text = text.slice(0, codeStart) + ' ' + text.slice(codeStart);
+            }
+        }
+    }
+    return text;
+}
+
+function findDoubleAsterisks(text, events) {
+    const bomLength = Number(text.startsWith('\uFEFF'));
+    const scopeDepth = { paragraph: 0, image: 0, link: 0 };
+    const prose = [];
+    for (const [direction, { type, start, end }] of events) {
+        if (Object.hasOwn(scopeDepth, type)) {
+            scopeDepth[type] += direction === 'enter' ? 1 : -1;
+        }
+        else if (direction === 'enter' && (type === 'data' || type === 'characterEscape') &&
+            scopeDepth.paragraph && !scopeDepth.image && !scopeDepth.link) {
+            const startOffset = start.offset + bomLength;
+            const endOffset = end.offset + bomLength;
+            const previous = prose.at(-1);
+            if (previous?.end === startOffset) {
+                previous.end = endOffset;
+            }
+            else {
+                prose.push({ start: startOffset, end: endOffset });
+            }
+        }
+    }
+    return prose.flatMap(({ start, end }) => Array.from(text.slice(start, end).matchAll(doubleAsterisk),
+        (match) => ({ offset: start + match.index, length: match[0].length })));
+}
+
+async function formatReplyForDisplay(restored, parseMarkup) {
+    let events = await parseMarkup(restored);
+    const markers = findDoubleAsterisks(restored, events);
+    const bomLength = Number(restored.startsWith('\uFEFF'));
+    let text = restored;
+    // Work from right to left to keep the offsets for earlier markers.
+    for (let index = markers.length - 1; index > 0; index--) {
+        const closing = markers[index];
+        const closingEnd = closing.offset + closing.length;
+        const opening = markers[index - 1];
+        if (opening.length !== closing.length || !/[\p{P}\p{S}]/u.test(text.charAt(closing.offset - 1)) ||
+            !superscriptDigit.test(text.charAt(closingEnd))) {
+            continue;
+        }
+        const corrected = text.slice(0, opening.offset) + '**' +
+            text.slice(opening.offset + opening.length, closing.offset) + '** ' + text.slice(closingEnd);
+        const correctedClosingEnd = closing.offset - opening.length + 4;
+        const correctedEvents = await parseMarkup(corrected);
+        if (!correctedEvents.some(([direction, { type, start, end }]) => direction === 'exit' && type === 'strong' &&
+            start.offset + bomLength === opening.offset && end.offset + bomLength === correctedClosingEnd)) {
+            continue;
+        }
+        text = corrected;
+        events = correctedEvents;
+        index--;
+    }
+    const formatted = formatEmphasis(text, events);
+    return spaceInlineCode(formatted, formatted === text ? events : await parseMarkup(formatted));
+}
+
+module.exports = { formatReplyForDisplay };

@@ -9,7 +9,7 @@
                   └─ 最终回复 → 润色网关
 ```
 
-桌面窗口先逐步显示原稿。对话回合结束后，转发程序从标记为 `final_answer` 的最终回复提取可润色文字。收到润色网关返回的片段后，程序按编号填回原稿，检查 Markdown 结构，再用同一个回复 ID 更新桌面上的回复。润色失败时，窗口显示原稿和失败提示。
+桌面窗口先逐步显示原稿。对话回合结束后，转发程序从标记为 `final_answer` 的最终回复提取可润色文字。收到润色网关返回的片段后，程序按编号填回原稿并校验 Markdown 结构。校验通过后，程序对回填好的 Markdown 做显示排版，再用同一个回复 ID 更新桌面上的回复。润色失败时，窗口显示原稿和失败提示。
 
 桌面应用后台保存对话历史。重新打开历史时，桌面窗口会读取后台保存的版本。
 
@@ -70,9 +70,9 @@
 
 转发程序按编号替换原稿里的文字。行列、换行、强调标记、代码、回复注释、链接目标和行号取自原稿。新文字里的 Markdown 标点按字面字符回填，例如单元格里的 `|` 写作 `\|`。
 
-转发程序整理加粗或斜体标记内侧的空格，将边缘的 `，。！？；：、` 移到标记外。行内代码紧接这些标点时，程序在开头反引号前补一个半角空格。
-
 程序使用同一解析器核对回填后的 Markdown 结构。编号缺失、重复、片段无效或 Markdown 结构发生变化时，桌面显示原稿和失败原因。
+
+校验通过后，所有显示排版统一由 `reply-display-format.cjs` 处理，输入是回填好的 Markdown。模块整理加粗或斜体标记内侧的空格，将边缘的 `，。！？；：、` 移到标记外。行内代码紧接这些标点时，模块在开头反引号前补一个半角空格。遇到 `）**¹` 这类写法时，模块在确认补空格能恢复加粗后，才在结束标记和上标之间补空格。
 
 ### 按自然段润色
 
@@ -104,6 +104,7 @@ npm.cmd ci --ignore-scripts
   "gemini": {
     "endpoint": "http://localhost:4141/v1/chat/completions",
     "model": "填写网关支持的模型名",
+    "reasoningEffort": "medium",
     "timeoutSeconds": 30,
     "instructionParagraphs": [
       "使用 context 理解前文，润色 draft 各片段的 text 并保留事实和结论。",
@@ -115,6 +116,8 @@ npm.cmd ci --ignore-scripts
 ```
 
 `relayPort` 是桌面窗口连接的端口。`backendPort` 是应用后台使用的固定端口，必须与转发端口不同。`historyDirectory` 的相对路径以工具目录为起点。已有润色记录时，沿用当前的记录目录就能续接会话。
+
+`reasoningEffort` 是可选的思考等级，取值由网关和模型决定。转发程序通过 `reasoning_effort` 发送该值。省略该项时，由上游服务使用默认设置。
 
 润色配置中的 `timeoutSeconds` 控制从发出网关请求到读完回复的等待时间。`instructionParagraphs` 中的每项对应一段润色指令。
 
@@ -153,5 +156,6 @@ pwsh.exe -NoProfile -File .\start-with-polish.ps1
 | `config.json` | 保存端口、历史目录和润色配置。 |
 | `start-with-polish.ps1` | 读取本机配置并启动转发程序和桌面应用。 |
 | `reply-polish-relay.cjs` | 转发桌面消息，在显示最终回复前请求润色。 |
-| `reply-markup.cjs` | 提取和回填文字片段，整理并检查 Markdown。 |
+| `reply-markup.cjs` | 提取和回填文字片段，校验回填后的 Markdown 结构。 |
+| `reply-display-format.cjs` | 根据通过校验的 Markdown 完成显示前的排版。 |
 | `package.json`、`package-lock.json` | 声明和锁定 Node.js 依赖。 |
