@@ -110,7 +110,7 @@ async function* readChatCompletionEvents(body)
     }
 }
 
-async function polishTurnAnswer({ threadId, turn }, original, userMessages, sendPreview)
+async function polishTurnAnswer({ threadId, turn }, original, userMessages, updateReply)
 {
     const directory = join(historyRoot, sha256(threadId));
     const turnFile = sha256(turn.id) + '.json';
@@ -158,7 +158,7 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages, send
         return configFailure(invalidEndpoint);
     }
 
-    const { model, apiKey, reasoningEffort, timeoutSeconds, instructionParagraphs } = settings;
+    const { model, apiKey, reasoningEffort, timeoutSeconds, characterDelayMs, instructionParagraphs } = settings;
     if (!hasText(model) || !hasText(apiKey))
     {
         return configFailure('润色配置的 model 和 apiKey 必须是非空字符串');
@@ -170,6 +170,10 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages, send
     if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds * 1000 > 0x7fff_ffff)
     {
         return configFailure('润色配置的 timeoutSeconds 必须是在转发程序计时范围内的正整数');
+    }
+    if (!Number.isInteger(characterDelayMs) || characterDelayMs < 1 || characterDelayMs > 0x7fff_ffff)
+    {
+        return configFailure('润色配置的 characterDelayMs 必须是在转发程序计时范围内的正整数（单位为毫秒）');
     }
     if (!Array.isArray(instructionParagraphs)
         || instructionParagraphs.length === 0
@@ -194,7 +198,10 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages, send
 
         const request = new AbortController();
         const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeoutSeconds * 1000), request.signal]);
+        const { addFragment, finish, stop } = createReplyRestorer(original, prepared, updateReply, shutdown.signal, characterDelayMs);
         let rawPolishText = '';
+        let lineNumber = 0;
+        const lineFailures = [];
         try
         {
             const response = await fetch(endpoint, {
@@ -222,20 +229,15 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages, send
                 return fail(`润色网关返回 HTTP ${response.status}`);
             }
 
-            const { addFragment, finish } = createReplyRestorer(original, prepared, sendPreview);
             let pendingLine = '';
             let finishReason;
+            let streamComplete = false;
             polishResult = { failureReason: '润色网关未返回完整的正文' };
-            readStream:
             for await (const { data, failed } of readChatCompletionEvents(response.body))
             {
                 if (data.trim() === '[DONE]')
                 {
-                    if (finishReason === 'stop' && hasText(rawPolishText))
-                    {
-                        const failureReason = pendingLine ? await addFragment(JSON.parse(pendingLine)) : undefined;
-                        polishResult = failureReason ? { failureReason } : await finish();
-                    }
+                    streamComplete = finishReason === 'stop' && hasText(rawPolishText);
                     break;
                 }
                 const chunk = JSON.parse(data);
@@ -257,14 +259,18 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages, send
                     pendingLine = lines.pop();
                     for (const line of lines)
                     {
-                        const failureReason = await addFragment(JSON.parse(line));
-                        if (failureReason)
-                        {
-                            polishResult = { failureReason };
-                            break readStream;
-                        }
+                        addLine(line);
                     }
                 }
+            }
+            if (streamComplete)
+            {
+                if (pendingLine)
+                {
+                    addLine(pendingLine);
+                }
+                polishResult = await finish();
+                polishResult.failures.push(...lineFailures);
             }
         }
         catch (error)
@@ -291,7 +297,31 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages, send
             }
             polishResult = { failureReason };
         }
-        logPolishResult(polishResult.failureReason, polishResult.restored ?? rawPolishText);
+        finally
+        {
+            stop();
+        }
+        logPolishResult(polishResult.failureReason ?? polishResult.failures?.join('，'), polishResult.restored ?? rawPolishText);
+
+        function addLine(line)
+        {
+            lineNumber++;
+            let fragment;
+            try
+            {
+                fragment = JSON.parse(line);
+            }
+            catch
+            {
+                lineFailures.push(`Gemini 返回第 ${lineNumber} 行：JSON 格式无效`);
+                return;
+            }
+            const failureReason = addFragment(fragment);
+            if (failureReason)
+            {
+                lineFailures.push(`Gemini 返回第 ${lineNumber} 行：${failureReason}`);
+            }
+        }
     }
 
     let historyNotice = '';
@@ -310,7 +340,9 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages, send
     {
         return originalWithFailure(polishResult.failureReason) + historyNotice;
     }
-    return polishResult.text + historyNotice;
+    const validationNotice = polishResult.failures?.length ? '\n\n' +
+        polishResult.failures.map((failureReason) => '- ' + failureReason + '。').join('\n') : '';
+    return polishResult.text + validationNotice + historyNotice;
 
     function originalWithFailure(reason)
     {
@@ -389,7 +421,12 @@ function connectDesktop(frontend, backendUrl, backendToken)
                 return;
             }
 
-            if (method === 'item/completed')
+            if (method === 'item/started' && params?.item?.type === 'agentMessage')
+            {
+                const state = turns.get(turnKey(params.threadId, params.turnId));
+                state?.startedAtByItem.set(params.item.id, params.startedAtMs);
+            }
+            else if (method === 'item/completed')
             {
                 const { threadId, turnId, item } = params ?? {};
                 const key = turnKey(threadId, turnId);
@@ -398,7 +435,7 @@ function connectDesktop(frontend, backendUrl, backendToken)
                 {
                     if (!state)
                     {
-                        state = { userMessages: new Map(), finalAnswers: new Map() };
+                        state = { userMessages: new Map(), finalAnswers: new Map(), startedAtByItem: new Map() };
                         turns.set(key, state);
                     }
                     const content = item.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
@@ -424,18 +461,22 @@ function connectDesktop(frontend, backendUrl, backendToken)
                     const finalItem = answers.at(-1).params.item;
                     if (finalItem.text.trim() !== '')
                     {
-                        let previewStarted = false;
-                        finalItem.text = await polishTurnAnswer(params, finalItem.text, [...state.userMessages.values()], sendPreview);
-
-                        function sendPreview(text)
+                        const displayedItem = { ...finalItem };
+                        const update = {
+                            method: 'item/started',
+                            params: {
+                                threadId: params.threadId, turnId: params.turn.id, item: displayedItem,
+                                startedAtMs: state.startedAtByItem.get(displayedItem.id) ?? Date.now()
+                            }
+                        };
+                        finalItem.text = await polishTurnAnswer(params, displayedItem.text, [...state.userMessages.values()], (text) =>
                         {
-                            const delta = previewStarted ? text : '\n\n---\n\n**润色预览**\n\n' + text;
-                            previewStarted = true;
-                            send({
-                                method: 'item/agentMessage/delta',
-                                params: { threadId: params.threadId, turnId: params.turn.id, itemId: finalItem.id, delta }
-                            });
-                        }
+                            if (text !== displayedItem.text)
+                            {
+                                displayedItem.text = text;
+                                send(update);
+                            }
+                        });
                     }
                     for (const answer of answers)
                     {

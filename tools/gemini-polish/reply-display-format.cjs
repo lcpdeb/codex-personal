@@ -98,8 +98,8 @@ function findDoubleAsterisks(text, events) {
         (match) => ({ offset: start + match.index, length: match[0].length })));
 }
 
-async function formatReplyForDisplay(restored, parseMarkup) {
-    let events = await parseMarkup(restored);
+async function formatReplyForDisplay(restored, parseMarkup, events) {
+    events ??= await parseMarkup(restored);
     const markers = findDoubleAsterisks(restored, events);
     const bomLength = Number(restored.startsWith('\uFEFF'));
     let text = restored;
