@@ -7,7 +7,7 @@ const { EOL } = require('node:os');
 const { join, resolve: resolvePath } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { WebSocket, WebSocketServer } = require('ws');
-const { prepareReply, restoreReply } = require('./reply-markup.cjs');
+const { prepareReply, createReplyRestorer } = require('./reply-markup.cjs');
 
 const [appServerExecutable, relayPortArgument, desktopExecutable] = process.argv.slice(2);
 const config = JSON.parse(readFileSync(0, 'utf8'));
@@ -90,7 +90,27 @@ function preparePolishContextMessage(message)
     return { role: message.role, content };
 }
 
-async function polishTurnAnswer({ threadId, turn }, original, userMessages)
+async function* readChatCompletionEvents(body)
+{
+    let pending = '';
+    for await (const chunk of body.pipeThrough(new TextDecoderStream()))
+    {
+        const events = (pending + chunk).split(/\r?\n\r?\n/);
+        pending = events.pop();
+        for (const event of events)
+        {
+            const lines = event.split(/\r?\n/);
+            const data = lines.filter((line) => line.startsWith('data:'))
+                .map((line) => line.slice(5).replace(/^ /, '')).join('\n');
+            if (data)
+            {
+                yield { data, failed: lines.some((line) => /^event: ?error$/.test(line)) };
+            }
+        }
+    }
+}
+
+async function polishTurnAnswer({ threadId, turn }, original, userMessages, sendPreview)
 {
     const directory = join(historyRoot, sha256(threadId));
     const turnFile = sha256(turn.id) + '.json';
@@ -174,7 +194,7 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages)
 
         const request = new AbortController();
         const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeoutSeconds * 1000), request.signal]);
-        let rawPolishText;
+        let rawPolishText = '';
         try
         {
             const response = await fetch(endpoint, {
@@ -189,7 +209,7 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages)
                 body: JSON.stringify({
                     model,
                     reasoning_effort: reasoningEffort,
-                    stream: false,
+                    stream: true,
                     messages: [
                         { role: 'system', content: instructionParagraphs.join(EOL + EOL) },
                         { role: 'user', content: JSON.stringify({ context, draft: prepared.draft }) }
@@ -202,21 +222,49 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages)
                 return fail(`润色网关返回 HTTP ${response.status}`);
             }
 
-            const choice = (await response.json())?.choices?.[0];
-            rawPolishText = choice?.message?.content;
-            if (!hasText(rawPolishText))
+            const { addFragment, finish } = createReplyRestorer(original, prepared, sendPreview);
+            let pendingLine = '';
+            let finishReason;
+            polishResult = { failureReason: '润色网关未返回完整的正文' };
+            readStream:
+            for await (const { data, failed } of readChatCompletionEvents(response.body))
             {
-                return fail('润色网关未返回完整的正文');
-            }
-            if (choice.finish_reason === 'length')
-            {
-                polishResult = { failureReason: '润色网关未返回完整的正文' };
-            }
-            else
-            {
-                const fenced = /^```json[ \t]*\r?\n(\s*\[[\s\S]*\]\s*)\r?\n```$/i.exec(rawPolishText.trim());
-                const fragments = JSON.parse(fenced?.[1] ?? rawPolishText);
-                polishResult = await restoreReply(original, prepared, fragments);
+                if (data.trim() === '[DONE]')
+                {
+                    if (finishReason === 'stop' && hasText(rawPolishText))
+                    {
+                        const failureReason = pendingLine ? await addFragment(JSON.parse(pendingLine)) : undefined;
+                        polishResult = failureReason ? { failureReason } : await finish();
+                    }
+                    break;
+                }
+                const chunk = JSON.parse(data);
+                if (failed || chunk.error)
+                {
+                    if (chunk.error?.code !== 'incomplete_stream')
+                    {
+                        polishResult = { failureReason: '润色网关的流式输出中断' };
+                    }
+                    break;
+                }
+                const choice = chunk.choices?.[0];
+                finishReason = choice?.finish_reason ?? finishReason;
+                const content = choice?.delta?.content;
+                if (typeof content === 'string' && content.length > 0)
+                {
+                    rawPolishText += content;
+                    const lines = (pendingLine + content).split('\n');
+                    pendingLine = lines.pop();
+                    for (const line of lines)
+                    {
+                        const failureReason = await addFragment(JSON.parse(line));
+                        if (failureReason)
+                        {
+                            polishResult = { failureReason };
+                            break readStream;
+                        }
+                    }
+                }
             }
         }
         catch (error)
@@ -376,7 +424,18 @@ function connectDesktop(frontend, backendUrl, backendToken)
                     const finalItem = answers.at(-1).params.item;
                     if (finalItem.text.trim() !== '')
                     {
-                        finalItem.text = await polishTurnAnswer(params, finalItem.text, [...state.userMessages.values()]);
+                        let previewStarted = false;
+                        finalItem.text = await polishTurnAnswer(params, finalItem.text, [...state.userMessages.values()], sendPreview);
+
+                        function sendPreview(text)
+                        {
+                            const delta = previewStarted ? text : '\n\n---\n\n**润色预览**\n\n' + text;
+                            previewStarted = true;
+                            send({
+                                method: 'item/agentMessage/delta',
+                                params: { threadId: params.threadId, turnId: params.turn.id, itemId: finalItem.id, delta }
+                            });
+                        }
                     }
                     for (const answer of answers)
                     {

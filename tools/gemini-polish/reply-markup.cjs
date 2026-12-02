@@ -99,7 +99,8 @@ function markupStructure(events) {
 
 async function prepareReply(original) {
     const events = await parseMarkup(original);
-    const parts = collectSpans(original, events).sort(byStart).map((span) => {
+    const { spans, blockEnds } = collectSpans(original, events);
+    const parts = spans.sort(byStart).map((span) => {
         if (span.kind === 'text') {
             const raw = original.slice(span.start, span.end);
             return { ...span, kind: 'fragment', template: [{ kind: 'text', raw }], draftText: raw, paragraph: false };
@@ -114,13 +115,27 @@ async function prepareReply(original) {
             draft.push({ id: part.id, text: part.draftText });
         }
     }
-    return { draft, parts, structure: markupStructure(events) };
+    const previewEndsById = new Map();
+    let partEnd = 0;
+    let lastId;
+    for (const end of blockEnds) {
+        while (parts[partEnd]?.end <= end) {
+            lastId = parts[partEnd++].id ?? lastId;
+        }
+        // A fragment can span a paragraph and the code block that follows it.
+        if (lastId !== undefined && !(parts[partEnd]?.start < end)) {
+            previewEndsById.set(lastId, { end, partEnd });
+            lastId = undefined;
+        }
+    }
+    return { draft, parts, previewEndsById, structure: markupStructure(events) };
 }
 
 function collectSpans(original, events) {
     const bomLength = Number(original.startsWith('\uFEFF'));
     const offsetOf = ({ offset }) => offset + bomLength;
     const spans = [];
+    const blockEnds = [];
     const parents = [];
     const editableLinkEnds = new WeakMap();
     let inlineSpans;
@@ -150,6 +165,10 @@ function collectSpans(original, events) {
         }
 
         parents.pop();
+        if (parents.length === 0) {
+            // Top-level blocks keep all cells of a table and items of a list together.
+            blockEnds.push(end);
+        }
         if (parents.at(-1)?.type === 'codeText') {
             if (type === 'codeTextData') {
                 inlineCodeText += context.sliceSerialize(token);
@@ -221,7 +240,7 @@ function collectSpans(original, events) {
             }
         }
     }
-    return spans;
+    return { spans, blockEnds };
 }
 
 function* sourcePieces(original, spans, cursor = 0, end = original.length) {
@@ -389,32 +408,51 @@ function fillPiece(part, textById) {
     return filled;
 }
 
-async function restoreReply(original, { draft, parts, structure }, polished) {
-    if (!Array.isArray(polished) || polished.length !== draft.length) {
-        return { failureReason: '润色稿必须返回与原稿数量相同的文字片段' };
-    }
+function createReplyRestorer(original, { draft, parts, previewEndsById, structure }, sendPreview) {
     const textById = new Map(draft.map(({ id }) => [id, null]));
     const reflowFragmentIds = new Set(parts.filter((part) => part.canReflow).map((part) => part.id));
-    for (const fragment of polished) {
+    let nextId = 1;
+    let previewed = { end: 0, partEnd: 0 };
+    return { addFragment, finish };
+
+    async function addFragment(fragment) {
         const text = fragment?.text;
         const trimmed = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
         if (!trimmed || textById.get(fragment.id) !== null || /[\u2028\u2029\0]/.test(text)) {
-            return { failureReason: '润色稿含有无效或重复的片段编号，或片段正文无效' };
+            return '润色稿含有无效或重复的片段编号，或片段正文无效';
         }
         if (trimmed.includes('\n') && !reflowFragmentIds.has(fragment.id)) {
-            return { failureReason: '润色稿在需要保持单行的片段中加入了换行' };
+            return '润色稿在需要保持单行的片段中加入了换行';
         }
         textById.set(fragment.id, trimmed);
+        let ready;
+        while (typeof textById.get(nextId) === 'string') {
+            ready = previewEndsById.get(nextId++) ?? ready;
+        }
+        if (ready) {
+            const blockParts = parts.slice(previewed.partEnd, ready.partEnd);
+            const restored = fillParts(blockParts, previewed.end, ready.end);
+            sendPreview(await formatReplyForDisplay(restored, parseMarkup));
+            previewed = ready;
+        }
     }
-    const pieces = Array.from(sourcePieces(original, parts)).flatMap((piece) => fillPiece(piece, textById));
-    const restored = pieces.map(({ raw }) => raw).join('');
-    const events = await parseMarkup(restored);
-    let failureReason;
-    if (markupStructure(events) !== structure) {
-        failureReason = '润色稿改变了原稿的 Markdown 结构';
+
+    async function finish() {
+        if (nextId <= draft.length) {
+            return { failureReason: '润色稿必须返回与原稿数量相同的文字片段' };
+        }
+        const restored = fillParts(parts, 0, original.length);
+        const events = await parseMarkup(restored);
+        if (markupStructure(events) !== structure) {
+            return { restored, failureReason: '润色稿改变了原稿的 Markdown 结构' };
+        }
+        return { restored, text: await formatReplyForDisplay(restored, parseMarkup) };
     }
-    const text = await formatReplyForDisplay(restored, parseMarkup);
-    return { restored, text, failureReason };
+
+    function fillParts(blockParts, start, end) {
+        const pieces = Array.from(sourcePieces(original, blockParts, start, end)).flatMap((piece) => fillPiece(piece, textById));
+        return pieces.map(({ raw }) => raw).join('');
+    }
 }
 
-module.exports = { prepareReply, restoreReply };
+module.exports = { prepareReply, createReplyRestorer };
