@@ -1,5 +1,4 @@
 const { setTimeout: delay } = require('node:timers/promises');
-const { isDeepStrictEqual } = require('node:util');
 const { formatReplyForDisplay } = require('./reply-display-format.cjs');
 
 const linkLineNumber = /\((?:line[ \t]+\d+|第[ \t]*\d+[ \t]*行)\)(?=[ \t]*$)/i;
@@ -29,10 +28,10 @@ const paragraphLineBreak = /^[ \t]*\\?(?:\r\n|[\r\n])[ \t]*$/;
 const literalTextToken = /^(?:data$|escapeMarker$|character(?:Escape|Reference))/;
 const inlineCodeMarker = '⟦CODE⟧';
 const emphasisMarkers = new Map([['⟦BOLD⟧', '**'], ['⟦ITALIC⟧', '*'], ['⟦STRIKETHROUGH⟧', '~~']]);
-// A pair is one protected piece. A lone CODE marker stays in the text and fails validation.
+// A pair is one piece. A lone CODE marker stays in the text so it can be reported.
 const placeholderSeparator = /(⟦CODE⟧[\s\S]*?⟦CODE⟧|⟦(?!CODE⟧)[^⟦⟧]*⟧)/u;
 const placeholderBracket = /[⟦⟧]/u;
-const numberPattern = /[+\-−]?\p{Nd}+(?:[.,，．]\p{Nd}+)*(?:[eE][+\-−]?\p{Nd}+)?[%％]?/gu;
+const numberedPlaceholder = /_\d+⟧$/u;
 const graphemes = new Intl.Segmenter();
 
 const byStart = (first, second) => first.start - second.start;
@@ -65,7 +64,7 @@ function codexAnnotations(source) {
         const onlyAnnotationOnLine = horizontalWhitespace.test(source.slice(Math.max(lineStart, bomLength), start)) &&
             /^[ \t]*(?=[\r\n]|$)/.test(source.slice(end));
         effects.enter('codexAnnotation', {
-            polishProtection: { syntax: 'ANNOTATION', preserveBlankSlots: true, onlyAnnotationOnLine }
+            polishProtection: { syntax: 'ANNOTATION', onlyAnnotationOnLine }
         });
         return consumeMarker;
 
@@ -106,7 +105,7 @@ async function prepareReply(original) {
     const parts = spans.sort(byStart).map((span) => {
         if (span.kind === 'text') {
             const raw = original.slice(span.start, span.end);
-            return { ...span, kind: 'fragment', template: [{ kind: 'text', raw }], draftText: raw, paragraph: false };
+            return { ...span, kind: 'fragment', template: [{ raw }], draftText: raw };
         }
         return span;
     });
@@ -134,7 +133,7 @@ async function prepareReply(original) {
     if (lastId !== undefined || parts.slice(partEnd).some(({ id }) => id !== undefined)) {
         blockRanges.push({ end: original.length, partEnd: parts.length });
     }
-    return { draft, parts, blockRanges, structure: markupStructure(events) };
+    return { draft, parts, blockRanges };
 }
 
 function collectSpans(original, events) {
@@ -192,15 +191,17 @@ function collectSpans(original, events) {
                 const placeholder = '⟦CODE_' + previous.codeCount + '⟧';
                 // Keep the original gap and code together, even if the model moves the line break.
                 previous.template.push({
-                    kind: 'protected', syntax: 'CODE', codeBlock: true, placeholder,
+                    syntax: 'CODE', codeBlock: true, placeholder,
                     raw: original.slice(previous.end, end)
-                }, { kind: 'fixedSpace', raw: '' });
+                }, { raw: '' });
                 previous.draftText += '\n' + placeholder;
                 previous.end = end;
             }
             else {
                 // A block outside an editable paragraph has its own fragment ID.
-                spans.push({ kind: 'literal', start, end, draftText: '⟦CODE_1⟧' });
+                const placeholder = '⟦CODE_1⟧';
+                const codeBlock = { placeholder, syntax: 'CODE', codeBlock: true, raw: original.slice(start, end) };
+                spans.push({ kind: 'literal', start, end, draftText: placeholder, template: [{ raw: '' }, codeBlock, { raw: '' }] });
             }
             continue;
         }
@@ -280,28 +281,25 @@ function* collectInlineFragments(original, { spans, start, end, canReflow, isTab
         }
         // Unrecognized Markdown stays in the original between editable fragments.
         if (fragmentPieces.length) {
-            yield prepareParagraph(fragmentPieces, canReflow);
+            yield prepareParagraph(fragmentPieces, canReflow, isTableCell);
             fragmentPieces = [];
         }
     }
     if (fragmentPieces.length) {
-        yield prepareParagraph(fragmentPieces, canReflow);
+        yield prepareParagraph(fragmentPieces, canReflow, isTableCell);
     }
 }
 
-function prepareParagraph(pieces, canReflow) {
+function prepareParagraph(pieces, canReflow, isTableCell) {
     // Whitespace at a fragment boundary stays with the surrounding original.
     while (pieces.at(-1).kind === 'literal' && !pieces.at(-1).syntax) {
         pieces.pop();
     }
-    const template = [{ kind: 'text', raw: '' }];
+    const template = [{ raw: '' }];
     const placeholderCounts = new Map();
-    for (const { raw, kind, syntax, codeText, preserveBlankSlots, emphasisBoundary, foldsToSpace } of pieces) {
+    for (const { raw, kind, syntax, codeText, emphasisBoundary, foldsToSpace } of pieces) {
         const slot = template.at(-1);
         if (kind === 'text' || horizontalWhitespace.test(raw)) {
-            if (kind === 'text') {
-                slot.kind = 'text';
-            }
             slot.raw += raw;
             if (slot.draftRaw !== undefined) {
                 slot.draftRaw += raw;
@@ -312,9 +310,6 @@ function prepareParagraph(pieces, canReflow) {
             slot.raw += raw;
         }
         else {
-            if (preserveBlankSlots && horizontalWhitespace.test(slot.raw)) {
-                slot.kind = 'fixedSpace';
-            }
             if (emphasisBoundary === 'opening') {
                 slot.preserveTrailingSpace = true;
             }
@@ -333,8 +328,7 @@ function prepareParagraph(pieces, canReflow) {
                     ? '⟦' + syntax + '_' + number + '⟧'
                     : inlineCodeMarker + codeText + inlineCodeMarker;
             }
-            template.push({ kind: codeText === undefined ? 'protected' : 'inlineCode', raw, placeholder, syntax }, {
-                kind: preserveBlankSlots ? 'fixedSpace' : 'text',
+            template.push({ raw, placeholder, syntax }, {
                 raw: '',
                 preserveLeadingSpace: emphasisBoundary === 'closing'
             });
@@ -350,13 +344,11 @@ function prepareParagraph(pieces, canReflow) {
         : undefined;
     return {
         kind: 'fragment', start: pieces[0].start, end: pieces.at(-1).end, template, draftText,
-        paragraph: true, canReflow, codeCount: placeholderCounts.get('CODE') ?? 0
+        canReflow, isTableCell, codeCount: placeholderCounts.get('CODE') ?? 0
     };
 }
 
-function* characterSteps(before, after) {
-    const oldChars = Array.from(graphemes.segment(before), ({ segment }) => segment);
-    const newChars = Array.from(graphemes.segment(after), ({ segment }) => segment);
+function* characterSteps(oldChars, newChars) {
     const sharedLength = Math.min(oldChars.length, newChars.length);
     let start = 0;
     let suffixLength = 0;
@@ -369,22 +361,85 @@ function* characterSteps(before, after) {
 
     const oldLength = oldChars.length - start - suffixLength;
     const newLength = newChars.length - start - suffixLength;
-    for (let step = 1; step <= Math.max(oldLength, newLength); step++) {
+    for (let step = 0; step < Math.max(oldLength, newLength); step++) {
         const oldEnd = start + Math.min(step, oldLength);
         const newEnd = start + Math.min(step, newLength);
-        yield escapeMarkdownText(newChars.slice(0, newEnd).join('') + oldChars.slice(oldEnd).join(''));
+        yield newChars.slice(0, newEnd).concat(oldChars.slice(oldEnd));
     }
 }
 
-async function formatMatchingStructure(text, structure) {
-    const events = await parseMarkup(text);
-    if (markupStructure(events) === structure) {
-        return formatReplyForDisplay(text, parseMarkup, events);
+async function displaySections(markdown) {
+    const { spans } = collectSpans(markdown, await parseMarkup(markdown));
+    const sections = [[]];
+    for (const part of sourcePieces(markdown, spans.sort(byStart))) {
+        const editable = part.canReflow || part.isTableCell;
+        const pieces = editable ? part.template : [part];
+        const displayPieces = pieces.map((piece) => ({
+            raw: piece.raw,
+            chars: editable && !piece.placeholder
+                ? Array.from(graphemes.segment(piece.raw.replace(/\\([\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e])/g, '$1')),
+                    ({ segment }) => segment) : []
+        }));
+        if (part.isTableCell) {
+            sections.push([]);
+        }
+        sections.at(-1).push(...displayPieces);
+    }
+    return sections;
+}
+
+async function* displayFrames(original, final, shouldStop) {
+    if (original === final) {
+        return;
+    }
+    const [before, after] = await Promise.all([displaySections(original), displaySections(final)]);
+    if (before.length !== after.length) {
+        return;
+    }
+    const sections = before.map((pieces) => pieces.map(({ raw }) => raw).join(''));
+    for (const [index, section] of after.entries()) {
+        const finalText = section.map(({ raw }) => raw).join('');
+        if (sections[index] === finalText) {
+            continue;
+        }
+        sections[index] = finalText;
+        const settled = sections.join('');
+        let structure;
+        const lastTextPiece = section.findLast(({ chars }) => chars.length);
+        if (lastTextPiece) {
+            const oldChars = before[index].flatMap(({ chars }) => chars);
+            const newChars = section.flatMap(({ chars }) => chars);
+            for (const chars of characterSteps(oldChars, newChars)) {
+                if (shouldStop()) {
+                    return;
+                }
+                let offset = 0;
+                sections[index] = section.map((piece) => {
+                    if (!piece.chars.length) {
+                        return piece.raw;
+                    }
+                    const end = piece === lastTextPiece ? chars.length : offset + piece.chars.length;
+                    const text = escapeMarkdownText(chars.slice(offset, end).join(''));
+                    offset = end;
+                    return text;
+                }).join('');
+                const frame = sections.join('');
+                structure ??= markupStructure(await parseMarkup(settled));
+                if (markupStructure(await parseMarkup(frame)) === structure) {
+                    yield frame;
+                }
+            }
+        }
+        sections[index] = finalText;
+        yield settled;
     }
 }
 
-function restoreInlineCode(marker) {
-    const code = marker.slice(inlineCodeMarker.length, -inlineCodeMarker.length);
+function restoreInlineCode(marker, isTableCell) {
+    let code = marker.slice(inlineCodeMarker.length, -inlineCodeMarker.length);
+    if (isTableCell) {
+        code = code.replace(/(\\*)\|/g, (pipe, backslashes) => backslashes.length % 2 ? pipe : backslashes + '\\|');
+    }
     const longestRun = (code.match(/`+/g) ?? []).reduce((length, run) => Math.max(length, run.length), 0);
     const delimiter = '`'.repeat(longestRun + 1);
     const needsPadding = code.startsWith('`') || code.endsWith('`') ||
@@ -394,81 +449,71 @@ function restoreInlineCode(marker) {
 }
 
 function fillPiece(part, textById) {
-    if (part.kind === 'literal') {
-        return part.id === undefined || textById.get(part.id) === part.draftText
-            ? [part] : '代码块占位符与原稿不一致';
-    }
-    const { id, template, draftText, paragraph } = part;
+    const { id, template, draftText } = part;
     const text = textById.get(id);
     if (text === undefined) {
-        return template;
+        return [part];
     }
     if (text === draftText) {
         return template.map((piece) => piece.draftRaw === undefined ? piece : { ...piece, raw: piece.draftRaw });
     }
-    const chunks = paragraph ? text.split(placeholderSeparator) : [text];
-    if (chunks.length !== template.length) {
-        return '格式或代码占位符的数量与原稿不一致';
-    }
-    const originalMarkers = template.filter((piece) => piece.placeholder).map((piece) => piece.placeholder);
-    const returnedMarkers = chunks.filter((_, index) => index % 2 === 1);
-    const markersInOriginalOrder = isDeepStrictEqual(originalMarkers, returnedMarkers);
-    if (!markersInOriginalOrder && !isDeepStrictEqual(originalMarkers.sort(), returnedMarkers.sort())) {
-        return '润色稿更改了行内代码内容或格式标记';
-    }
-    const numberedMarkers = new Map(template.filter((piece) =>
-        piece.kind === 'protected' && /_\d+⟧$/.test(piece.placeholder)).map((piece) => [piece.placeholder, piece]));
-    const animate = part.canReflow && markersInOriginalOrder;
+    const chunks = text.split(placeholderSeparator);
+    const numberedMarkers = new Map(template.filter(({ placeholder }) =>
+        placeholder && numberedPlaceholder.test(placeholder)).map((piece) => [piece.placeholder, piece]));
+    const missingLinks = new Set(template.filter(({ syntax }) => syntax === 'LINK').map(({ placeholder }) => placeholder));
     const filled = [];
-    for (const [index, piece] of template.entries()) {
-        const chunk = numberedMarkers.get(chunks[index + 1])?.codeBlock ? chunks[index].trimEnd() : chunks[index];
-        switch (piece.kind) {
-            case 'inlineCode':
-            case 'protected':
-                filled.push(numberedMarkers.get(chunk) ?? {
-                    kind: 'literal',
-                    raw: emphasisMarkers.get(chunk) ?? restoreInlineCode(chunk)
-                });
-                break;
-            case 'fixedSpace':
-                if (!horizontalWhitespace.test(chunk)) {
-                    return '原稿中固定留空的位置出现了文字';
-                }
-                filled.push(piece);
-                break;
-            case 'text': {
-                if (paragraph && placeholderBracket.test(chunk)) {
-                    return '正文中出现了无效的占位符';
-                }
-                if (paragraph && !isDeepStrictEqual(piece.raw.match(numberPattern), chunk.match(numberPattern))) {
-                    return '正文中的数值与原稿不一致';
-                }
-                const previous = chunks[index - 1];
-                const next = chunks[index + 1];
-                let restoredChunk = chunk;
-                if (!restoredChunk && previous?.startsWith(inlineCodeMarker) && next?.startsWith(inlineCodeMarker)) {
-                    restoredChunk = piece.codeSeparator || ' ';
-                }
-                if (piece.preserveLeadingSpace && previous === template[index - 1]?.placeholder &&
-                    !leadingWhitespace.test(restoredChunk)) {
-                    const originalSpace = piece.raw.match(leadingWhitespace)?.[0] ?? '';
-                    restoredChunk = originalSpace + restoredChunk;
-                }
-                if (piece.preserveTrailingSpace && next === template[index + 1]?.placeholder &&
-                    !trailingWhitespace.test(restoredChunk)) {
-                    restoredChunk += piece.raw.match(trailingWhitespace)?.[0] ?? '';
-                }
-                const edit = animate && piece.raw !== restoredChunk && !piece.raw.includes('\\')
-                    ? { before: piece.raw, after: restoredChunk } : undefined;
-                filled.push({ kind: 'text', raw: escapeMarkdownText(restoredChunk), edit });
-                break;
+    for (const [index, chunk] of chunks.entries()) {
+        if (index % 2) {
+            const saved = numberedMarkers.get(chunk);
+            let raw = saved?.raw ?? emphasisMarkers.get(chunk);
+            if (chunk.startsWith(inlineCodeMarker)) {
+                raw = restoreInlineCode(chunk, part.isTableCell);
             }
+            if (raw === undefined) {
+                return '无法回填占位符 ' + chunk;
+            }
+            if (saved?.codeBlock && !/^[ \t]*[\r\n]/.test(raw) && filled.some((piece) => piece.raw)) {
+                raw = '\n\n' + raw;
+            }
+            missingLinks.delete(chunk);
+            filled.push({ raw });
+            continue;
         }
+
+        if (chunk.includes(inlineCodeMarker)) {
+            return '行内代码占位符 ⟦CODE⟧ 未配对';
+        }
+        const previous = chunks[index - 1];
+        const next = chunks[index + 1];
+        const slot = template[index];
+        let restoredChunk = chunk;
+        if (numberedMarkers.get(next)?.codeBlock) {
+            restoredChunk = chunk.trimEnd();
+        }
+        else if (numberedMarkers.get(previous)?.codeBlock && (chunk.trim() || next)) {
+            // Keep following prose off the code block's closing line.
+            restoredChunk = '\n\n' + chunk.trimStart();
+        }
+        else if (!chunk && previous?.startsWith(inlineCodeMarker) && next?.startsWith(inlineCodeMarker)) {
+            restoredChunk = slot?.codeSeparator || ' ';
+        }
+        if (slot?.preserveLeadingSpace && previous === template[index - 1]?.placeholder &&
+            !leadingWhitespace.test(restoredChunk)) {
+            restoredChunk = (slot.raw.match(leadingWhitespace)?.[0] ?? '') + restoredChunk;
+        }
+        if (slot?.preserveTrailingSpace && next === template[index + 1]?.placeholder &&
+            !trailingWhitespace.test(restoredChunk)) {
+            restoredChunk += slot.raw.match(trailingWhitespace)?.[0] ?? '';
+        }
+        filled.push({ raw: escapeMarkdownText(restoredChunk) });
     }
-    return filled;
+    if (missingLinks.size) {
+        return '缺少链接占位符 ' + [...missingLinks].join('、');
+    }
+    return text ? filled : [part];
 }
 
-function createReplyRestorer(original, { parts, blockRanges, structure }, updateReply, shutdownSignal, characterDelayMs) {
+function createReplyRestorer(original, { parts, blockRanges }, updateReply, shutdownSignal, characterDelayMs) {
     const fragments = new Map();
     const textById = new Map();
     const blocks = blockRanges.map(({ end, partEnd }, index) => {
@@ -496,25 +541,20 @@ function createReplyRestorer(original, { parts, blockRanges, structure }, update
         }
         const { id, text } = fragment;
         const { block, canReflow } = entry;
-        const trimmed = typeof text === 'string' ? text.replace(/\r\n?/g, '\n').trim() : '';
         if (textById.has(id)) {
             block.failureReason ??= '润色片段编号重复';
         }
         else {
-            textById.set(id, trimmed);
+            let normalizedText;
             block.pending--;
             if (typeof text !== 'string') {
                 block.failureReason ??= '润色片段正文必须是字符串';
             }
-            else if (!trimmed) {
-                block.failureReason ??= '润色片段正文为空';
+            else {
+                const trimmed = text.replace(/\r\n?|[\u2028\u2029]/g, '\n').trim();
+                normalizedText = canReflow ? trimmed : trimmed.replace(/[ \t]*\n[ \t\n]*/g, ' ');
             }
-            else if (/[\u2028\u2029\0]/.test(text)) {
-                block.failureReason ??= '润色片段正文包含无效字符';
-            }
-            else if (!canReflow && trimmed.includes('\n')) {
-                block.failureReason ??= '需要保持单行的片段中出现了换行';
-            }
+            textById.set(id, normalizedText);
         }
         enqueueReadyBlocks();
     }
@@ -529,7 +569,8 @@ function createReplyRestorer(original, { parts, blockRanges, structure }, update
     }
 
     async function displayBlock(block) {
-        if (stopped || shutdownSignal.aborted || block.failureReason) {
+        const shouldStop = () => stopped || shutdownSignal.aborted || block.failureReason;
+        if (shouldStop()) {
             return;
         }
         const pieces = [];
@@ -542,63 +583,31 @@ function createReplyRestorer(original, { parts, blockRanges, structure }, update
             pieces.push(...filled);
         }
         const restored = pieces.map(({ raw }) => raw).join('');
-        const failureReason = restored === block.original ? undefined : await structureFailure(assemble('raw', block, restored));
-        if (failureReason) {
-            block.failureReason ??= failureReason;
-            return;
-        }
-        const framePieces = pieces.map(({ raw, edit }) => edit?.before ?? raw);
-        let blockStructure;
-        let displayed = block.original;
-        for (const [index, { edit }] of pieces.entries()) {
-            if (!edit) {
-                continue;
-            }
-            for (const raw of characterSteps(edit.before, edit.after)) {
-                if (framePieces[index] === raw) {
-                    continue;
-                }
-                framePieces[index] = raw;
-                blockStructure ??= markupStructure(await parseMarkup(block.original));
-                const text = await formatMatchingStructure(framePieces.join(''), blockStructure);
-                if (stopped || shutdownSignal.aborted || block.failureReason) {
-                    return;
-                }
-                if (text !== undefined && text !== displayed) {
-                    updateReply(assemble('text', block, text));
-                    displayed = text;
-                    await delay(characterDelayMs);
-                }
-            }
-        }
         const text = await formatReplyForDisplay(restored, parseMarkup);
-        if (!stopped && !shutdownSignal.aborted && !block.failureReason) {
-            block.raw = restored;
+        let displayed = block.original;
+        for await (const frame of displayFrames(block.original, text, shouldStop)) {
+            if (shouldStop()) {
+                return;
+            }
+            if (frame !== displayed) {
+                updateReply(assemble(block, frame));
+                displayed = frame;
+                await delay(characterDelayMs);
+            }
+        }
+        if (!shouldStop()) {
             block.text = text;
-            updateReply(assemble('text'));
+            updateReply(assemble());
         }
     }
 
-    function assemble(field, replacing, replacement) {
+    function assemble(replacing, replacement) {
         return blocks.map((block) => {
             if (block === replacing) {
                 return replacement;
             }
-            return block.failureReason ? block.original : (block[field] ?? block.original);
+            return block.failureReason ? block.original : (block.text ?? block.original);
         }).join('') + tail;
-    }
-
-    async function structureFailure(markdown) {
-        const actual = markupStructure(await parseMarkup(markdown));
-        if (actual !== structure) {
-            const before = structure.split(' ');
-            const after = actual.split(' ');
-            const difference = before.findIndex((token, index) => token !== after[index]);
-            const index = difference < 0 ? before.length : difference;
-            const expected = before[index] || '文末';
-            const received = after[index] || '文末';
-            return 'Markdown 结构发生变化（原稿 ' + expected + '，替换后 ' + received + '）';
-        }
     }
 
     function stop() {
@@ -614,19 +623,9 @@ function createReplyRestorer(original, { parts, blockRanges, structure }, update
         enqueueReadyBlocks();
         await displayQueue;
 
-        // A late duplicate can invalidate a block that already contributed to another check.
-        if (await structureFailure(assemble('raw'))) {
-            let prefix = '';
-            for (const block of blocks) {
-                if (!block.failureReason && block.raw !== undefined) {
-                    block.failureReason = await structureFailure(prefix + block.raw + original.slice(block.end));
-                }
-                prefix += block.failureReason ? block.original : (block.raw ?? block.original);
-            }
-        }
         const failures = blocks.filter((block) => block.failureReason)
             .map((block) => '第 ' + block.number + ' 段：' + block.failureReason);
-        return { restored: assemble('raw'), text: assemble('text'), failures };
+        return { text: assemble(), failures };
     }
 }
 

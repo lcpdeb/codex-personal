@@ -199,7 +199,7 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages, upda
         const request = new AbortController();
         const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeoutSeconds * 1000), request.signal]);
         const { addFragment, finish, stop } = createReplyRestorer(original, prepared, updateReply, shutdown.signal, characterDelayMs);
-        let rawPolishText = '';
+        let hasPolishText = false;
         let lineNumber = 0;
         const lineFailures = [];
         try
@@ -237,7 +237,7 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages, upda
             {
                 if (data.trim() === '[DONE]')
                 {
-                    streamComplete = finishReason === 'stop' && hasText(rawPolishText);
+                    streamComplete = finishReason === 'stop' && hasPolishText;
                     break;
                 }
                 const chunk = JSON.parse(data);
@@ -254,7 +254,7 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages, upda
                 const content = choice?.delta?.content;
                 if (typeof content === 'string' && content.length > 0)
                 {
-                    rawPolishText += content;
+                    hasPolishText ||= hasText(content);
                     const lines = (pendingLine + content).split('\n');
                     pendingLine = lines.pop();
                     for (const line of lines)
@@ -291,7 +291,7 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages, upda
                 const networkCode = error.cause?.code;
                 failureReason = networkCode ? `润色网关请求失败（${networkCode}）` : '润色网关请求失败';
             }
-            if (!hasText(rawPolishText))
+            if (!hasPolishText)
             {
                 return fail(failureReason);
             }
@@ -301,7 +301,6 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages, upda
         {
             stop();
         }
-        logPolishResult(polishResult.failureReason ?? polishResult.failures?.join('，'), polishResult.restored ?? rawPolishText);
 
         function addLine(line)
         {
@@ -336,20 +335,29 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages, upda
     {
         historyNotice = `\n\n${historyFailure('save', error)}`;
     }
+    let replyText = polishResult.text;
     if (polishResult.failureReason)
     {
-        return originalWithFailure(polishResult.failureReason) + historyNotice;
+        replyText = originalWithFailure(polishResult.failureReason);
     }
-    const validationNotice = polishResult.failures?.length ? '\n\n' +
-        polishResult.failures.map((failureReason) => '- ' + failureReason + '。').join('\n') : '';
-    return polishResult.text + validationNotice + historyNotice;
+    else if (polishResult.failures?.length)
+    {
+        const failureItems = polishResult.failures.map((failureReason) => '- ' + failureReason + '。');
+        replyText = replyText.replace(/[\r\n]+$/, '') + '\n\n润色失败：\n' + failureItems.join('\n');
+    }
+    replyText += historyNotice;
+    if (prepared.draft.length > 0)
+    {
+        logPolishResult(polishResult.failureReason ?? polishResult.failures?.join('，'), replyText);
+    }
+    return replyText;
 
     function originalWithFailure(reason)
     {
         return `${original}\n\n润色失败。${reason}。以上为原稿。`;
     }
 
-    function logPolishResult(failureReason, draftText)
+    function logPolishResult(failureReason, replyText)
     {
         const timestamp = new Date().toISOString();
         let heading;
@@ -359,12 +367,17 @@ async function polishTurnAnswer({ threadId, turn }, original, userMessages, upda
         }
         else
         {
-            heading = `[${timestamp}] Markdown 校验通过`;
+            heading = `[${timestamp}]`;
         }
         const lines = [heading];
-        if (hasText(draftText))
+        if (hasText(replyText))
         {
-            lines.push('--- 润色前 ---', original, '--- 润色后 ---', draftText);
+            lines.push('------------------------------ 润色前 ------------------------------', original,
+                '------------------------------ 润色后 ------------------------------', replyText);
+            if (!/[\r\n]$/.test(replyText))
+            {
+                lines.push('');
+            }
         }
         console.error(lines.join('\n'));
     }
