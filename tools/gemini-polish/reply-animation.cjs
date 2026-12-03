@@ -2,22 +2,44 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { displaySections, parseMarkup, markupStructure, escapeMarkdownText } = require('./reply-markup.cjs');
 
 function* characterSteps(oldChars, newChars) {
-    const sharedLength = Math.min(oldChars.length, newChars.length);
-    let start = 0;
-    let suffixLength = 0;
-    while (start < sharedLength && oldChars[start] === newChars[start]) {
-        start++;
-    }
-    while (start + suffixLength < sharedLength && oldChars.at(-1 - suffixLength) === newChars.at(-1 - suffixLength)) {
-        suffixLength++;
+    // Preserve matching characters throughout the text, including between separate edits.
+    const shared = Array.from({ length: oldChars.length + 1 }, () => new Uint32Array(newChars.length + 1));
+    for (let oldIndex = oldChars.length - 1; oldIndex >= 0; oldIndex--) {
+        for (let newIndex = newChars.length - 1; newIndex >= 0; newIndex--) {
+            if (oldChars[oldIndex] === newChars[newIndex]) {
+                shared[oldIndex][newIndex] = 1 + shared[oldIndex + 1][newIndex + 1];
+            }
+            else {
+                shared[oldIndex][newIndex] = Math.max(shared[oldIndex + 1][newIndex], shared[oldIndex][newIndex + 1]);
+            }
+        }
     }
 
-    const oldLength = oldChars.length - start - suffixLength;
-    const newLength = newChars.length - start - suffixLength;
-    for (let step = 0; step < Math.max(oldLength, newLength); step++) {
-        const oldEnd = start + Math.min(step, oldLength);
-        const newEnd = start + Math.min(step, newLength);
-        yield newChars.slice(0, newEnd).concat(oldChars.slice(oldEnd));
+    let oldIndex = 0;
+    let newIndex = 0;
+    while (oldIndex < oldChars.length || newIndex < newChars.length) {
+        if (oldChars[oldIndex] === newChars[newIndex]) {
+            oldIndex++;
+            newIndex++;
+            continue;
+        }
+        const oldStart = oldIndex;
+        const newStart = newIndex;
+        while ((oldIndex < oldChars.length || newIndex < newChars.length) && oldChars[oldIndex] !== newChars[newIndex]) {
+            if (newIndex === newChars.length || (oldIndex < oldChars.length && shared[oldIndex + 1][newIndex] >= shared[oldIndex][newIndex + 1])) {
+                oldIndex++;
+            }
+            else {
+                newIndex++;
+            }
+        }
+        const oldLength = oldIndex - oldStart;
+        const newLength = newIndex - newStart;
+        for (let step = 1; step <= Math.max(oldLength, newLength); step++) {
+            const oldEnd = oldStart + Math.min(step, oldLength);
+            const newEnd = newStart + Math.min(step, newLength);
+            yield newChars.slice(0, newEnd).concat(oldChars.slice(oldEnd));
+        }
     }
 }
 
