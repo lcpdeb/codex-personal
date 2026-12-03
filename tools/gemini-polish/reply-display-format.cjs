@@ -1,3 +1,5 @@
+const { parseMarkup } = require('./reply-markup.cjs');
+
 const chinesePunctuation = '，。！？；：、';
 const horizontalWhitespace = /^[ \t]*$/;
 const openingEdge = new RegExp('^[ \\t' + chinesePunctuation + ']+');
@@ -10,13 +12,11 @@ function formatEmphasis(text, events) {
     // Keep alternating text and formatting runs so each run can update its adjacent text.
     const runs = [{ raw: '' }];
     const bomLength = Number(text.startsWith('\uFEFF'));
-    const scopeDepth = { paragraph: 0, image: 0, link: 0 };
+    const scopeDepth = { image: 0, link: 0 };
     let cursor = 0;
     for (const [direction, { type, start, end }] of events) {
         if (Object.hasOwn(scopeDepth, type)) {
-            if (type !== 'link' || scopeDepth.paragraph || text.charAt(end.offset + bomLength - 1) !== ')') {
-                scopeDepth[type] += direction === 'enter' ? 1 : -1;
-            }
+            scopeDepth[type] += direction === 'enter' ? 1 : -1;
             continue;
         }
         const width = emphasisWidths.get(type);
@@ -54,7 +54,7 @@ function formatEmphasis(text, events) {
 
 function spaceInlineCode(text, events) {
     const bomLength = Number(text.startsWith('\uFEFF'));
-    const scopeDepth = { paragraph: 0, image: 0, link: 0 };
+    const scopeDepth = { image: 0, link: 0 };
     // Work from right to left so insertions preserve the remaining parser offsets.
     for (let index = events.length - 1; index >= 0; index--) {
         const [direction, { type, start }] = events[index];
@@ -62,7 +62,7 @@ function spaceInlineCode(text, events) {
             scopeDepth[type] += direction === 'exit' ? 1 : -1;
         }
         else if (type === 'codeText' && direction === 'exit' &&
-            !scopeDepth.image && !(scopeDepth.paragraph && scopeDepth.link)) {
+            !scopeDepth.image && !scopeDepth.link) {
             const codeStart = start.offset + bomLength;
             const preceding = text[codeStart - 1];
             if (preceding && chinesePunctuation.includes(preceding)) {
@@ -98,8 +98,8 @@ function findDoubleAsterisks(text, events) {
         (match) => ({ offset: start + match.index, length: match[0].length })));
 }
 
-async function formatReplyForDisplay(restored, parseMarkup, events) {
-    events ??= await parseMarkup(restored);
+async function formatReplyForDisplay(restored) {
+    let events = await parseMarkup(restored);
     const markers = findDoubleAsterisks(restored, events);
     const bomLength = Number(restored.startsWith('\uFEFF'));
     let text = restored;
