@@ -108,13 +108,24 @@ async function formatReplyForDisplay(restored) {
         const closing = markers[index];
         const closingEnd = closing.offset + closing.length;
         const opening = markers[index - 1];
-        if (opening.length !== closing.length || !/[\p{P}\p{S}]/u.test(text.charAt(closing.offset - 1)) ||
-            !superscriptDigit.test(text.charAt(closingEnd))) {
+        if (opening.length !== closing.length) {
             continue;
         }
-        const corrected = text.slice(0, opening.offset) + '**' +
-            text.slice(opening.offset + opening.length, closing.offset) + '** ' + text.slice(closingEnd);
-        const correctedClosingEnd = closing.offset - opening.length + 4;
+        let content = text.slice(opening.offset + opening.length, closing.offset);
+        let suffix;
+        if (/[\p{P}\p{S}]/u.test(content.slice(-1)) && superscriptDigit.test(text.charAt(closingEnd))) {
+            suffix = ' ';
+        }
+        else {
+            const edge = content.match(closingEdge)?.[0] ?? '';
+            suffix = edge.replace(/[ \t]/g, '');
+            if (closing.length !== 2 || !suffix) {
+                continue;
+            }
+            content = content.slice(0, -edge.length);
+        }
+        const corrected = text.slice(0, opening.offset) + '**' + content + '**' + suffix + text.slice(closingEnd);
+        const correctedClosingEnd = opening.offset + 4 + content.length;
         const correctedEvents = await parseMarkup(corrected);
         if (!correctedEvents.some(([direction, { type, start, end }]) => direction === 'exit' && type === 'strong' &&
             start.offset + bomLength === opening.offset && end.offset + bomLength === correctedClosingEnd)) {
