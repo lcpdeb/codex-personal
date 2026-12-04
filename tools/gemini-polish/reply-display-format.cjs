@@ -52,12 +52,12 @@ function formatEmphasis(text, events) {
     return runs.map(({ raw }) => raw).join('');
 }
 
-function spaceInlineCode(text, events) {
+function spaceInlineMarkup(text, events) {
     const bomLength = Number(text.startsWith('\uFEFF'));
     const scopeDepth = { image: 0, link: 0 };
     // Work from right to left so insertions preserve the remaining parser offsets.
     for (let index = events.length - 1; index >= 0; index--) {
-        const [direction, { type, start }] = events[index];
+        const [direction, { type, start, end }] = events[index];
         if (Object.hasOwn(scopeDepth, type)) {
             scopeDepth[type] += direction === 'exit' ? 1 : -1;
         }
@@ -67,6 +67,14 @@ function spaceInlineCode(text, events) {
             const preceding = text[codeStart - 1];
             if (preceding && chinesePunctuation.includes(preceding)) {
                 text = text.slice(0, codeStart) + ' ' + text.slice(codeStart);
+            }
+        }
+        else if (type === 'codexAnnotation' && direction === 'exit') {
+            const annotationEnd = end.offset + bomLength;
+            const following = text.slice(annotationEnd);
+            // Codex reads these adjacent forms as part of the annotation directive.
+            if (/^(?:[A-Za-z]|\{.*?\}|\[.*?\])/.test(following)) {
+                text = text.slice(0, annotationEnd) + ' ' + following;
             }
         }
     }
@@ -117,11 +125,11 @@ async function formatReplyForDisplay(restored) {
             suffix = ' ';
         }
         else {
-            const edge = content.match(closingEdge)?.[0] ?? '';
-            suffix = edge.replace(/[ \t]/g, '');
-            if (closing.length !== 2 || !suffix) {
+            const edge = content.match(closingEdge)?.[0];
+            if (closing.length !== 2 || !edge) {
                 continue;
             }
+            suffix = edge.replace(/[ \t]/g, '');
             content = content.slice(0, -edge.length);
         }
         const corrected = text.slice(0, opening.offset) + '**' + content + '**' + suffix + text.slice(closingEnd);
@@ -136,7 +144,7 @@ async function formatReplyForDisplay(restored) {
         index--;
     }
     const formatted = formatEmphasis(text, events);
-    return spaceInlineCode(formatted, formatted === text ? events : await parseMarkup(formatted));
+    return spaceInlineMarkup(formatted, formatted === text ? events : await parseMarkup(formatted));
 }
 
 module.exports = { formatReplyForDisplay };
