@@ -94,6 +94,7 @@ async function* readChatCompletionEvents(body)
 
 async function polishReply({ threadId, turnId, original, userMessages, updateReply, configPath, historyRoot, shutdownSignal })
 {
+    let rawModelOutput = '';
     const directory = join(historyRoot, sha256(threadId));
     const turnFile = sha256(turnId) + '.json';
     const historyFailure = (action, error) =>
@@ -233,6 +234,7 @@ async function polishReply({ threadId, turnId, original, userMessages, updateRep
                 const content = choice?.delta?.content;
                 if (typeof content === 'string' && content.length > 0)
                 {
+                    rawModelOutput += content;
                     hasPolishText ||= hasText(content);
                     const lines = (pendingLine + content).split('\n');
                     pendingLine = lines.pop();
@@ -350,8 +352,12 @@ async function polishReply({ threadId, turnId, original, userMessages, updateRep
             heading = `[${timestamp}]`;
         }
         const lines = [heading,
-            '------------------------------ 润色前 ------------------------------', original,
-            '------------------------------ 润色后 ------------------------------', replyText];
+            '------------------------------ 润色前 ------------------------------', original];
+        if (rawModelOutput)
+        {
+            lines.push('------------------------------ 模型原始返回 ------------------------------', rawModelOutput);
+        }
+        lines.push('------------------------------ 润色后 ------------------------------', replyText);
         if (!/[\r\n]$/.test(replyText))
         {
             lines.push('');

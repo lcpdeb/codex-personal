@@ -81,7 +81,7 @@ function spaceInlineMarkup(text, events) {
     return text;
 }
 
-function findDoubleAsterisks(text, events) {
+function findProse(text, events, includeEmphasisMarkers) {
     const bomLength = Number(text.startsWith('\uFEFF'));
     const scopeDepth = { paragraph: 0, image: 0, link: 0 };
     const prose = [];
@@ -89,7 +89,8 @@ function findDoubleAsterisks(text, events) {
         if (Object.hasOwn(scopeDepth, type)) {
             scopeDepth[type] += direction === 'enter' ? 1 : -1;
         }
-        else if (direction === 'enter' && (type === 'data' || type === 'characterEscape') &&
+        else if (direction === 'enter' && (type === 'data' || type === 'characterEscape' ||
+            (includeEmphasisMarkers && (type === 'strongSequence' || type === 'emphasisSequence'))) &&
             scopeDepth.paragraph && !scopeDepth.image && !scopeDepth.link) {
             const startOffset = start.offset + bomLength;
             const endOffset = end.offset + bomLength;
@@ -102,15 +103,42 @@ function findDoubleAsterisks(text, events) {
             }
         }
     }
-    return prose.flatMap(({ start, end }) => Array.from(text.slice(start, end).matchAll(doubleAsterisk),
+    return prose;
+}
+
+function formatBoldPairs(text, events) {
+    const boldPair = /(?<![\\*])\*\*(?!\*)([^*\r\n]+?)(?<!\\)\*\*(?!\*)/g;
+    let result = '';
+    let cursor = 0;
+    for (const { start, end } of findProse(text, events, true)) {
+        result += text.slice(cursor, start);
+        result += text.slice(start, end).replace(boldPair, (match, content) => {
+            const trimmed = content.trim();
+            const quoted = /^「(\s*)([^「」]*?)(\s*)」$/.exec(trimmed);
+            if (quoted?.[2]) {
+                const [, leadingSpace, label, trailingSpace] = quoted;
+                return '「' + leadingSpace + '**' + label + '**' + trailingSpace + '」';
+            }
+            return trimmed ? '**' + trimmed + '**' : match;
+        });
+        cursor = end;
+    }
+    return result + text.slice(cursor);
+}
+
+function findDoubleAsterisks(text, events) {
+    return findProse(text, events, false).flatMap(({ start, end }) => Array.from(text.slice(start, end).matchAll(doubleAsterisk),
         (match) => ({ offset: start + match.index, length: match[0].length })));
 }
 
 async function formatReplyForDisplay(restored) {
     let events = await parseMarkup(restored);
-    const markers = findDoubleAsterisks(restored, events);
-    const bomLength = Number(restored.startsWith('\uFEFF'));
-    let text = restored;
+    let text = formatBoldPairs(restored, events);
+    if (text !== restored) {
+        events = await parseMarkup(text);
+    }
+    const markers = findDoubleAsterisks(text, events);
+    const bomLength = Number(text.startsWith('\uFEFF'));
     // Work from right to left to keep the offsets for earlier markers.
     for (let index = markers.length - 1; index > 0; index--) {
         const closing = markers[index];

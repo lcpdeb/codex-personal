@@ -31,8 +31,6 @@ const graphemes = new Intl.Segmenter();
 const byStart = (first, second) => first.start - second.start;
 const isProtectedInline = (token) => token.type === 'image' || token.type === 'link';
 
-const escapeMarkdownText = (text) => text.replace(/[!-/:-@[-`{-~]/g, '\\$&');
-
 async function parseMarkup(text) {
     const { parse, postprocess, preprocess } = await import('micromark');
     const { gfm } = await import('micromark-extension-gfm');
@@ -120,7 +118,13 @@ async function prepareReply(original) {
             }
         }
         else if (span.kind === 'fragment') {
-            parts.push(preparePolishFragment(span));
+            const { listItemPrefixStart, ...fragment } = span;
+            const part = preparePolishFragment(fragment);
+            if (listItemPrefixStart !== undefined) {
+                part.listItemPrefix = original.slice(listItemPrefixStart, part.start);
+                part.start = listItemPrefixStart;
+            }
+            parts.push(part);
         }
         else if (span.kind === 'text') {
             const raw = original.slice(start, end);
@@ -135,7 +139,7 @@ async function prepareReply(original) {
     for (const part of parts) {
         if (hasEditableText && part.draftText !== undefined) {
             part.id = draft.length + 1;
-            draft.push({ id: part.id, text: part.draftText });
+            draft.push({ id: part.id, text: (part.listItemPrefix ?? '') + part.draftText });
         }
     }
     const blockRanges = [];
@@ -164,6 +168,7 @@ async function extractMarkup(original) {
     const spans = [];
     const blockEnds = [];
     const parents = [];
+    let orderedListPrefix;
     let inlineSpans;
     let inlineCodeText = '';
     for (const [direction, token, context] of events) {
@@ -184,6 +189,9 @@ async function extractMarkup(original) {
         }
 
         parents.pop();
+        if (type === 'listItemPrefix' && parents.at(-1)?.type === 'listOrdered') {
+            orderedListPrefix = { start, end };
+        }
         if (parents.length === 0) {
             // Top-level blocks keep all cells of a table and items of a list together.
             blockEnds.push(end);
@@ -205,6 +213,9 @@ async function extractMarkup(original) {
             const canReflow = type === 'paragraph' && !parents.some((parent) => paragraphContainers.has(parent.type));
             if (inlineSpans.length) {
                 for (const part of collectInlineFragments(original, { start, end, spans: inlineSpans, canReflow, isTableCell })) {
+                    if (type === 'paragraph' && part.start === orderedListPrefix?.end) {
+                        part.listItemPrefixStart = orderedListPrefix.start;
+                    }
                     spans.push(part);
                 }
             }
@@ -361,8 +372,7 @@ async function displaySections(markdown) {
         const displayPieces = runs.map(({ raw, isText }) => ({
             raw,
             chars: isText
-                ? Array.from(graphemes.segment(raw.replace(/\\([\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e])/g, '$1')),
-                    ({ segment }) => segment) : []
+                ? Array.from(graphemes.segment(raw), ({ segment }) => segment) : []
         }));
         if (part.isTableCell) {
             sections.push([]);
@@ -372,11 +382,8 @@ async function displaySections(markdown) {
     return sections;
 }
 
-function restoreInlineCode(marker, isTableCell) {
-    let code = marker.slice(inlineCodeMarker.length, -inlineCodeMarker.length);
-    if (isTableCell) {
-        code = code.replace(/(\\*)\|/g, (pipe, backslashes) => backslashes.length % 2 ? pipe : backslashes + '\\|');
-    }
+function restoreInlineCode(marker) {
+    const code = marker.slice(inlineCodeMarker.length, -inlineCodeMarker.length);
     const longestRun = (code.match(/`+/g) ?? []).reduce((length, run) => Math.max(length, run.length), 0);
     const delimiter = '`'.repeat(longestRun + 1);
     const needsPadding = code.startsWith('`') || code.endsWith('`') ||
@@ -386,13 +393,20 @@ function restoreInlineCode(marker, isTableCell) {
 }
 
 function fillPiece(part, textById) {
-    const { id, template, draftText } = part;
-    const text = textById.get(id);
+    const { id, template, draftText, listItemPrefix = '' } = part;
+    let text = textById.get(id);
     if (text === undefined) {
         return { text: part.raw };
     }
+    if (listItemPrefix) {
+        const returnedPrefix = /^\d{1,9}[.)][ \t]+/.exec(text)?.[0];
+        if (returnedPrefix?.trimEnd() !== listItemPrefix.trimEnd()) {
+            return { failureReason: '列表项编号与原稿不一致：应以 ' + listItemPrefix.trimEnd() + ' 开头' };
+        }
+        text = text.slice(returnedPrefix.length);
+    }
     if (text === draftText) {
-        return { text: template.map((piece) => piece.draftRaw ?? piece.raw).join('') };
+        return { text: listItemPrefix + template.map((piece) => piece.draftRaw ?? piece.raw).join('') };
     }
     const chunks = text.split(placeholderSeparator);
     const numberedMarkers = new Map(template.filter(({ placeholder }) =>
@@ -404,7 +418,7 @@ function fillPiece(part, textById) {
             const saved = numberedMarkers.get(chunk);
             let raw = saved?.raw ?? emphasisMarkers.get(chunk);
             if (chunk.startsWith(inlineCodeMarker)) {
-                raw = restoreInlineCode(chunk, part.isTableCell);
+                raw = restoreInlineCode(chunk);
             }
             if (raw === undefined) {
                 return { failureReason: '无法回填占位符 ' + chunk };
@@ -442,12 +456,12 @@ function fillPiece(part, textById) {
             !trailingWhitespace.test(restoredChunk)) {
             restoredChunk += slot.raw.match(trailingWhitespace)?.[0] ?? '';
         }
-        restoredText += escapeMarkdownText(restoredChunk);
+        restoredText += restoredChunk;
     }
     if (missingLinks.size) {
         return { failureReason: '缺少链接占位符 ' + [...missingLinks].join('、') };
     }
-    return { text: text ? restoredText : part.raw };
+    return { text: text ? listItemPrefix + restoredText : part.raw };
 }
 
 function restoreBlock(original, { parts, start, end }, textById) {
@@ -462,4 +476,4 @@ function restoreBlock(original, { parts, start, end }, textById) {
     return { text };
 }
 
-module.exports = { prepareReply, restoreBlock, parseMarkup, displaySections, markupStructure, escapeMarkdownText };
+module.exports = { prepareReply, restoreBlock, parseMarkup, displaySections, markupStructure };

@@ -1,5 +1,5 @@
 const { setTimeout: delay } = require('node:timers/promises');
-const { displaySections, parseMarkup, markupStructure, escapeMarkdownText } = require('./reply-markup.cjs');
+const { displaySections, parseMarkup, markupStructure } = require('./reply-markup.cjs');
 
 function* characterSteps(oldChars, newChars) {
     // Preserve matching characters throughout the text, including between separate edits.
@@ -74,7 +74,7 @@ async function* displayFrames(original, final, shouldStop) {
                         return piece.raw;
                     }
                     const end = piece === lastTextPiece ? chars.length : offset + piece.chars.length;
-                    const text = escapeMarkdownText(chars.slice(offset, end).join(''));
+                    const text = chars.slice(offset, end).join('');
                     offset = end;
                     return text;
                 }).join('');
